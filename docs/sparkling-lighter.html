@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Sparkling Connect 1.8.0 · Торговля на Lighter</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f1f7ff;color:#122b4a;font:16px/1.53 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif}
+main{width:min(100%,1000px);margin:auto;padding:32px 54px 38px;background:white}
+header,footer,.row,nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{padding-bottom:18px;border-bottom:1px solid #cfe2fa}
+.brand svg{width:156px;height:auto;display:block}
+header span,footer{font-size:14px;color:#0a548f;font-weight:600}
+h1,h2,h3,p,ol{margin:0}
+h1,h2,h3,strong,b{color:#081c36}
+h1{font-size:clamp(32px,5vw,47px);line-height:1.08;letter-spacing:-.043em;margin:28px 0 14px}
+h2{font-size:clamp(24px,3vw,30px);letter-spacing:-.03em;line-height:1.16}
+h3{font-size:18px;line-height:1.26}
+p{margin-top:9px}
+a{color:#045abc;text-underline-offset:3px;font-weight:600;overflow-wrap:anywhere}
+a:hover{color:#003779}
+nav{justify-content:flex-start;gap:9px 22px;margin-top:18px;font-size:15px}
+nav a,.row a,footer a{text-decoration:none}
+.actions{display:flex;align-items:center;flex-wrap:wrap;gap:12px 20px;margin-top:19px}
+.primary{padding:10px 17px;border-radius:10px;background:#075fd6;color:white;text-decoration:none}
+.primary:hover{background:#064ea7;color:white}
+section{margin-top:27px;padding-top:24px;border-top:1px solid #cfe2fa}
+ol{list-style:none;padding:0;counter-reset:step}
+li{counter-increment:step;position:relative;padding-left:44px;margin-top:21px}
+li:before{content:counter(step);position:absolute;left:0;top:-3px;background:#e4f2ff;color:#0058b8;border-radius:50%;width:31px;height:31px;display:grid;place-items:center;font-weight:700}
+code{font: .89em/1.5 Menlo,Consolas,monospace;color:#054f99;overflow-wrap:anywhere}
+pre{margin:10px 0 0;padding:12px 16px;white-space:pre-wrap;background:#102842;border-radius:10px}
+pre code{color:white}
+.box{background:#ecf6ff;padding:14px 18px;border-radius:12px;margin:15px 0 0}
+.box p:first-child{margin:0}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:17px}
+.grid article{padding:16px;border:1px solid #c5def8;border-radius:14px}
+.grid article:first-child{background:#f1f8ff}
+.price{font-weight:750;color:#045aba;font-size:24px;letter-spacing:-.035em;margin-top:5px}
+.row a{font-size:14px}
+table{width:100%;margin-top:13px;border-collapse:collapse;line-height:1.4;text-align:left}
+th,td{vertical-align:top;padding:12px 10px;border-bottom:1px solid #d5e5f7}
+th{width:24%;padding-left:0;color:#092451}
+article p,td{font-size:15px}
+footer{padding-top:20px;margin-top:30px;border-top:1px solid #cfe2fa}
+@media(max-width:640px){main{padding:20px 5% 28px}.brand svg{width:126px}header span{font-size:12px}.grid{grid-template-columns:1fr;gap:10px}li{padding-left:34px}li:before{height:25px;width:25px;top:0;font-size:14px}body{font-size:15px}pre{padding:10px}table,tbody,tr,th,td{display:block;width:100%}th{border:0;padding:12px 0 3px}td{padding:0 0 11px}.row{gap:7px}nav{gap:7px 15px}}
+@media print{body{background:white;font-size:10pt}main{width:100%;padding:0}nav{display:none}h1{font-size:26pt}section{margin-top:14px;padding-top:12px}article,li,p,tr,pre,.box{break-inside:avoid}h2,h3,.row{break-after:avoid}.price{font-size:16pt}pre{border:1px solid #c5def8}pre code,.primary{color:#092451}td,article p{font-size:10pt}}
+</style>
+</head>
+<body><main id="top">
+<header><div class="brand" aria-label="Sparkling"><svg width="490" height="132" viewBox="0 0 490 132" fill="none" xmlns="http://www.w3.org/2000/svg">
+<circle cx="57" cy="57" r="9" fill="#009CFF"/>
+<circle cx="57" cy="76" r="9" fill="#009CFF"/>
+<circle cx="76" cy="57" r="9" fill="#009CFF"/>
+<circle cx="75.5" cy="39.5" r="6.5" fill="#009CFF"/>
+<circle cx="75.5" cy="92.5" r="6.5" fill="#009CFF"/>
+<circle cx="93.5" cy="75.5" r="6.5" transform="rotate(90 93.5 75.5)" fill="#009CFF"/>
+<circle cx="39.5" cy="75.5" r="6.5" transform="rotate(90 39.5 75.5)" fill="#009CFF"/>
+<circle cx="56.5" cy="39.5" r="6.5" fill="#009CFF"/>
+<circle cx="57" cy="22" r="5" fill="#009CFF"/>
+<circle cx="110" cy="57" r="5" transform="rotate(90 110 57)" fill="#009CFF"/>
+<circle cx="75" cy="110" r="5" transform="rotate(-180 75 110)" fill="#009CFF"/>
+<circle cx="22" cy="75" r="5" transform="rotate(-90 22 75)" fill="#009CFF"/>
+<circle cx="57" cy="4" r="4" fill="#009CFF"/>
+<circle cx="128" cy="57" r="4" transform="rotate(90 128 57)" fill="#009CFF"/>
+<circle cx="75" cy="128" r="4" transform="rotate(-180 75 128)" fill="#009CFF"/>
+<circle cx="4" cy="75" r="4" transform="rotate(-90 4 75)" fill="#009CFF"/>
+<circle cx="56.5" cy="92.5" r="6.5" fill="#009CFF"/>
+<circle cx="93.5" cy="56.5" r="6.5" transform="rotate(90 93.5 56.5)" fill="#009CFF"/>
+<circle cx="39.5" cy="56.5" r="6.5" transform="rotate(90 39.5 56.5)" fill="#009CFF"/>
+<circle cx="76" cy="76" r="9" fill="#009CFF"/>
+<path d="M468.428 106C464.436 106 460.943 105.425 457.95 104.274C454.956 103.181 452.608 101.599 450.906 99.5274C449.262 97.5137 448.294 95.2123 448 92.6233H456.365C456.776 94.6945 458.038 96.2767 460.151 97.3699C462.264 98.5206 464.876 99.0959 467.987 99.0959H468.868C472.801 99.0959 475.912 98.0315 478.201 95.9027C480.491 93.774 481.635 90.5233 481.635 86.1507V76.3986L482.516 78.4699C481.459 80.7712 479.727 82.7849 477.321 84.511C474.914 86.1795 471.95 87.0137 468.428 87.0137C464.906 87.0137 461.648 86.2082 458.654 84.5973C455.719 82.9863 453.342 80.5411 451.522 77.2616C449.761 73.9247 448.881 69.8397 448.881 65.0068C448.881 60.174 449.761 56.1178 451.522 52.8384C453.283 49.5014 455.631 47.0274 458.566 45.4164C461.56 43.8055 464.847 43 468.428 43C470.834 43 473.036 43.4315 475.031 44.2945C477.027 45.1575 478.642 46.2507 479.874 47.574C481.166 48.8973 481.958 50.2206 482.252 51.5438L481.635 53.6151V43.863H490V87.0137C490 90.6384 489.149 93.889 487.447 96.7658C485.744 99.6425 483.249 101.886 479.962 103.497C476.734 105.166 472.889 106 468.428 106ZM469.484 80.1096C471.539 80.1096 473.505 79.5055 475.384 78.2973C477.262 77.0315 478.759 75.2767 479.874 73.0329C481.048 70.7315 481.635 68.0562 481.635 65.0068C481.635 61.9575 481.078 59.2822 479.962 56.9808C478.906 54.6795 477.468 52.9247 475.648 51.7164C473.887 50.5082 471.979 49.9041 469.925 49.9041H469.22C467.048 49.9041 465.052 50.4507 463.233 51.5438C461.413 52.5795 459.945 54.2192 458.83 56.463C457.774 58.7069 457.245 61.5548 457.245 65.0068C457.245 70.1274 458.302 73.9247 460.415 76.3986C462.587 78.8726 465.375 80.1096 468.78 80.1096H469.484Z" fill="black"/>
+<path d="M404 43.8627H412.299V53.6118L411.251 51.7137C412.532 49.1255 414.395 47.0261 416.841 45.4157C419.346 43.8052 422.49 43 426.276 43C429.595 43 432.42 43.6327 434.749 44.898C437.137 46.1059 438.943 47.8601 440.166 50.1608C441.389 52.4039 442 55.0497 442 58.098V87H433.701V59.8235C433.701 57.7529 433.381 55.9987 432.74 54.5608C432.158 53.0654 431.197 51.915 429.857 51.1098C428.576 50.3046 426.916 49.902 424.878 49.902H424.179C422.083 49.902 420.132 50.4196 418.326 51.4549C416.521 52.4902 415.065 53.9856 413.959 55.9412C412.852 57.8967 412.299 60.1974 412.299 62.8431V87H404V43.8627Z" fill="black"/>
+<path d="M384.429 43.4286H392.571V87H384.429V43.4286ZM384 26H393V35.5857H384V26Z" fill="black"/>
+<path d="M366 26H374V87H366V26Z" fill="black"/>
+<path d="M322 26H330.444V87H322V26ZM335.778 65.3014L341.822 59.6371L362 87H351.6L335.778 65.3014ZM329.467 63.21L350 43.4286H361.111L341.556 61.7286L337.556 65.4757L329.467 73.2314V63.21Z" fill="black"/>
+<path d="M292 43.4257H300.036V56.4535L299.5 55.6871C299.738 53.0191 300.512 50.7485 301.821 48.8752C303.131 46.9452 304.738 45.4977 306.643 44.5327C308.607 43.5109 310.72 43 312.982 43H317V50.8337H313.429C310.75 50.8337 308.429 51.3729 306.464 52.4515C304.56 53.53 303.071 55.0911 302 57.1346C300.988 59.1782 300.482 61.6191 300.482 64.4574V86H292V43.4257Z" fill="black"/>
+<path d="M259.536 88C256.775 88 254.279 87.4519 252.048 86.3558C249.875 85.2596 248.142 83.7308 246.85 81.7692C245.617 79.8077 245 77.6154 245 75.1923C245 72.6538 245.617 70.4327 246.85 68.5288C248.142 66.625 249.992 65.0962 252.4 63.9423C254.808 62.7885 257.686 62.0673 261.033 61.7788L274.6 60.7404V67.0577L262.179 68.0096C259.477 68.2404 257.333 68.9904 255.748 70.2596C254.162 71.4712 253.369 73 253.369 74.8462C253.369 76.6346 254.044 78.1346 255.395 79.3462C256.746 80.5 258.449 81.0769 260.505 81.0769H261.21C263.148 81.0769 265.027 80.6154 266.848 79.6923C268.727 78.7692 270.254 77.5865 271.429 76.1442C272.603 74.6442 273.19 73.1154 273.19 71.5577V59.4423C273.19 57.4808 272.809 55.7788 272.045 54.3365C271.34 52.8942 270.283 51.7981 268.874 51.0481C267.523 50.2981 265.908 49.9231 264.029 49.9231H263.324C260.798 49.9231 258.713 50.5289 257.069 51.7404C255.425 52.8942 254.485 54.4519 254.25 56.4135H245.881C246.116 52.4327 247.878 49.2019 251.167 46.7212C254.514 44.2404 258.684 43 263.676 43C267.2 43 270.313 43.6923 273.014 45.0769C275.716 46.4615 277.801 48.3942 279.269 50.875C280.796 53.3558 281.56 56.2115 281.56 59.4423V77.6154C281.56 81.5385 281.706 84.7115 282 87.1346H274.071C274.013 86.4423 273.925 85.75 273.807 85.0577C273.631 82.8077 273.602 80.3846 273.719 77.7885L274.248 78.1346C274.189 78.4231 274.13 78.7115 274.071 79C274.013 79.2308 273.954 79.4615 273.895 79.6923C273.308 81.25 272.28 82.6635 270.812 83.9327C269.402 85.2019 267.699 86.2115 265.702 86.9615C263.706 87.6538 261.65 88 259.536 88Z" fill="black"/>
+<path d="M199 43.8732H207.4V53.7408L206.693 51.8197C207.046 50.2479 207.989 48.7925 209.522 47.4535C211.055 46.1146 212.941 45.0376 215.181 44.2225C217.421 43.4075 219.691 43 221.989 43C225.703 43 228.975 43.9023 231.804 45.707C234.693 47.5117 236.933 50.1315 238.524 53.5662C240.175 56.9427 241 60.9887 241 65.7042C241 70.3615 240.116 74.4075 238.347 77.8423C236.638 81.277 234.251 83.8967 231.185 85.7014C228.179 87.5061 224.819 88.4085 221.105 88.4085C218.806 88.4085 216.625 88.0009 214.562 87.1859C212.499 86.3709 210.76 85.2939 209.345 83.9549C207.931 82.5577 207.017 81.0732 206.604 79.5014L207.4 77.6676V105H199V43.8732ZM220.575 81.4225C222.874 81.4225 224.907 80.8404 226.676 79.6761C228.503 78.4535 229.947 76.6779 231.008 74.3493C232.069 71.9624 232.6 69.0808 232.6 65.7042C232.6 60.6394 231.48 56.7681 229.24 54.0901C227 51.354 224.112 49.9859 220.575 49.9859H219.867C217.686 49.9859 215.653 50.5972 213.766 51.8197C211.88 52.984 210.347 54.7596 209.168 57.1465C207.989 59.5333 207.4 62.3859 207.4 65.7042C207.4 69.0225 207.989 71.8751 209.168 74.262C210.347 76.6488 211.88 78.4535 213.766 79.6761C215.653 80.8404 217.686 81.4225 219.867 81.4225H220.575Z" fill="black"/>
+<path d="M173.133 88C169.3 88 166.027 87.3942 163.314 86.1827C160.602 84.9712 158.538 83.2981 157.123 81.1635C155.708 78.9712 155 76.4904 155 73.7212H163.403C163.639 76.2019 164.641 78.0481 166.41 79.2596C168.179 80.4712 170.45 81.0769 173.221 81.0769H173.929C176.287 81.0769 178.233 80.5577 179.767 79.5192C181.359 78.4808 182.155 77.125 182.155 75.4519C182.155 74.0096 181.683 72.8269 180.74 71.9038C179.796 70.9808 178.263 70.3173 176.14 69.9135L169.683 68.7019C165.791 67.9519 162.666 66.5673 160.307 64.5481C157.948 62.5288 156.769 59.7885 156.769 56.3269C156.769 53.5577 157.536 51.1635 159.069 49.1442C160.602 47.125 162.636 45.5962 165.172 44.5577C167.708 43.5192 170.479 43 173.486 43C177.26 43 180.445 43.6058 183.039 44.8173C185.693 46.0288 187.668 47.7308 188.966 49.9231C190.322 52.0577 191 54.5096 191 57.2788H182.597C182.361 55.1442 181.536 53.3846 180.12 52C178.705 50.6154 176.641 49.9231 173.929 49.9231H173.221C170.803 49.9231 168.857 50.4712 167.383 51.5673C165.909 52.6058 165.172 53.9038 165.172 55.4615C165.172 56.9615 165.644 58.1731 166.587 59.0962C167.59 59.9615 169.182 60.5962 171.364 61L178.351 62.3846C182.066 63.0769 185.015 64.4615 187.197 66.5385C189.437 68.5577 190.558 71.3846 190.558 75.0192C190.558 77.5577 189.821 79.8365 188.346 81.8558C186.872 83.8173 184.808 85.3462 182.155 86.4423C179.56 87.4808 176.553 88 173.133 88Z" fill="black"/>
+</svg></div>
+<span>Connect 1.8.0</span></header>
+<h1>Торговля на Lighter через Sparkling</h1>
+<p>Ваш бот подписывает заявки локально ключом вашего счёта и отправляет их напрямую в Lighter по WebSocket. Для бессрочных фьючерсов нужен <b>Plus или Advanced</b>. Мастер сохраняет действующий тариф.</p>
+<div class="actions"><a class="primary" href="https://github.com/Swarm-AI-Labs/sparkling-lighter/tree/main">Sparkling Connect на GitHub ↗</a><a href="https://github.com/Swarm-AI-Labs/sparkling-lighter/archive/refs/heads/main.zip">Скачать ZIP из main ↓</a></div>
+<nav aria-label="Разделы"><a href="#account">Подключение</a><a href="#strategy">Бот и CLI</a><a href="#rates">Комиссии</a><a href="#limits">Лимиты</a><a href="#recovery">При сбое</a></nav>
+<section id="account"><h2>Подключение счёта</h2>
+<ol>
+<li><h3>Получите файл сети у Sparkling</h3>
+<p>Распакуйте ZIP и положите <code>testnet.json</code> или <code>mainnet.json</code> рядом с <code>README.md</code>. Для версии 1.8 нужен новый оригинал файла. Не редактируйте его. При обновлении сохраните ключи и журналы операций.</p></li>
+<li><h3>Проверьте связь без ключей</h3>
+<p>Нужны macOS или Linux и Python 3.10+. Откройте терминал в корне распакованного проекта. Для первой проверки используйте сеть с тестовыми средствами.</p>
+<pre><code>cd "Для специалиста/sparkling-lighter-fund"
+export SPARKLING_NETWORK=testnet
+sh start.sh --prepare</code></pre>
+<p>Для реальных средств укажите <code>export SPARKLING_NETWORK=mainnet</code> перед проверкой и используйте отдельный ключ этой сети. По умолчанию выбран Testnet. Выполняйте дальнейшие команды в том же терминале.</p></li>
+<li><h3>Подключите ключ в личном терминале</h3>
+<p>Остановите стратегию, проверьте открытые заявки и сверьте сеть, получателя и ставку с договором.</p>
+<pre><code>sh start.sh</code></pre>
+<p>Выберите <b>1</b>, чтобы указать полный путь к существующему файлу ключа, или <b>2</b>, чтобы зарегистрировать новый ключ на основном счёте. Если ключ уже настроен, мастер пропустит выбор.</p>
+<p>В файле подключения нужны четыре строки формата <code>ИМЯ=значение</code> без кавычек.</p>
+<pre><code>LIGHTER_NETWORK=testnet
+LIGHTER_ACCOUNT_INDEX=номер_счёта
+LIGHTER_API_KEY_INDEX=номер_слота
+LIGHTER_API_PRIVATE_KEY=ключ_API</code></pre>
+<p>Для Mainnet первая строка — <code>LIGHTER_NETWORK=mainnet</code>. Права на файл — 600, на каталог — 700. Мастер сохраняет ключ в <code>~/.config/sparkling-lighter-fund/</code> под именем <code>testnet.env</code> или <code>mainnet.env</code>.</p>
+<p><b>Ключи никому не отправляйте.</b> Для регистрации или разрешения комиссии может потребоваться подпись владельца через локальный ввод приватного ключа кошелька. Если правила фонда запрещают экспорт, остановите настройку.</p></li>
+<li><h3>Проверьте разрешение на комиссию</h3>
+<p>Новое разрешение действует 365 дней. Если мастер предлагает продлить повышенные лимиты, <code>KEEP</code> сохраняет их, а <code>STANDARD</code> выставляет 50 тиков для maker и taker на фьючерсах и 0 для спота. Это выбор лимитов комиссии. Снижение может затронуть другие интеграции с тем же получателем.</p>
+<p>Проверьте значения перед вводом <code>APPROVE</code>. При достаточном разрешении со сроком больше 14 дней подтверждение пропускается. Дождитесь <code>Verified | WebSocket ready</code>. Мастер завершит проверку без запуска бота.</p></li>
+</ol></section>
+<section id="strategy"><div class="row"><h2>Бот и CLI</h2><a href="https://github.com/Swarm-AI-Labs/sparkling-lighter/blob/main/Для%20специалиста/sparkling-lighter-fund/references/integration.md">Пример на Python ↗</a></div>
+<p>Задайте в процессе бота ту же сеть. Для своего файла задайте абсолютный путь в <code>SPARKLING_FUND_ENV</code>. Используйте один процесс отправки на ключ. В примере ниже замените путь на свой. Для стандартного расположения пропустите первую строку.</p>
+<pre><code>export SPARKLING_FUND_ENV="/полный/путь/к/файлу.env"
+sh scripts/setup.sh --status
+scripts/.venv/bin/python -B scripts/sparkling_lighter.py</code></pre>
+<p>Первая проверка показывает тариф и разрешение, вторая проверяет приватный WebSocket. Торговые команды доступны через Python. Перед запуском сверьте позиции и ордера с биржей. Дождитесь <code>client.trading_ready</code> и пустого <code>client.unresolved</code>.</p>
+</section>
+<section id="rates"><div class="row"><h2>Комиссии за исполнение</h2><a href="https://docs.lighter.xyz/trading/trading-fees">Ставки Lighter ↗</a></div>
+<p>Sparkling добавляет <b>0,5 б.п. (0,005%)</b> к ставке Lighter за каждое исполнение. На $100 000 это $5. Открытие и закрытие позиции оплачиваются отдельно.</p>
+<div class="grid">
+<article><h3>Plus</h3><div class="price">0,009% / 0,015%</div><p>Итого для maker / taker. При исполнении на $100 000 вы платите $9 или $15. Ставки биржи — 0,004% и 0,010%.</p><p>Задержка maker — 0 мс. Для taker, отмены и изменения заявки — 300 мс.</p></article>
+<article><h3>Advanced</h3><div class="price">0,009% / 0,033%</div><p>Итого для maker / taker без скидок. При исполнении на $100 000 вы платите $9 или $33. Ставки биржи — 0,004% и 0,028% до скидки за стейкинг LIT.</p><p>Задержка taker — 140 мс. Для maker и отмены — 0 мс.</p></article></div>
+<p>Указана задержка биржи без времени сети и очереди ключа. При переходе с Advanced на Plus taker и отмены замедлятся. Проверьте фактические ставки своего счёта перед запуском. <a href="https://docs.lighter.xyz/programs/partner-attribution">Для партнёрской комиссии Standard не подходит ↗</a></p></section>
+<section id="limits"><div class="row"><h2>Данные и лимиты Core Mainnet</h2><a href="https://docs.lighter.xyz/developers/reference/rate-limits">Лимиты Lighter ↗</a></div>
+<table aria-label="Лимиты Core Mainnet"><tbody>
+<tr><th scope="row"><a href="https://docs.lighter.xyz/api/websocket">WebSocket ↗</a></th><td>Позиции, заявки, сделки и стаканы. Базовые лимиты на IP — 50 соединений, 1 000 подписок суммарно и на соединение, 200 уникальных счетов, 200 исходящих сообщений в минуту, 50 запросов в обработке. Для торговых команд действуют отдельные лимиты.</td></tr>
+<tr><th scope="row">REST</th><td>Проверка условий и восстановление истории. Plus и Advanced — 24 000 единиц веса за скользящую минуту. Открытие WebSocket стоит 90 единиц. Регулярный опрос истории для работы бота не нужен.</td></tr>
+<tr><th scope="row">Индексер Sparkling</th><td>Планируется для чтения данных. 240 000 единиц веса в минуту — общий лимит авторизованного Builder. При прямом подключении действуют лимиты вашего счёта.</td></tr>
+<tr><th scope="row">Отправка</th><td>Plus — <b>4 000 запросов в минуту</b>. Advanced — 4 000–72 000 по уровню стейкинга LIT. Общий бюджет на адрес кошелька для всех ключей, субсчетов, REST и WebSocket. Пакет до 50 транзакций считается одним запросом.</td></tr>
+<tr><th scope="row">Отмены</th><td>Для индивидуальных отмен и пакетов только из них действует отдельный бюджет такого же размера. Массовая отмена и смешанный пакет расходуют лимит отправки.</td></tr>
+<tr><th scope="row">Заявки в ожидании</th><td>Plus — 500 на счёт и 100 на рынок. Advanced — 1 000 на счёт и 100 на рынок. Сюда входят ожидающие срабатывания заявки.</td></tr>
+<tr><th scope="row">Активные заявки</th><td>Plus — 750 на счёт и 250 на рынок. Advanced — 1 500 на счёт и 1 000 на рынок.</td></tr>
+</tbody></table>
+<div class="box"><p><b><a href="https://docs.lighter.xyz/developers/reference/volume-quota">Квота по объёму ↗</a></b> ограничивает торговлю отдельно от минутного лимита. Стартовая квота и остаток после перехода со Standard — 1 000 единиц на кошелёк. За каждые $2 исполненного объёма обычно начисляется 1 единица, на отдельных рынках — за $1.</p>
+<p>Создание, изменение, групповой ордер и массовая отмена обычно стоят по 1 единице за транзакцию, включая каждую такую транзакцию в пакете. Одиночная отмена бесплатна по квоте. Раз в 15 секунд доступен один бесплатный <code>sendTx</code>. Остаток смотрите в <code>volume_quota_remaining</code>, если биржа его передала.</p></div>
+</section>
+<section id="recovery"><h2>При сбое</h2>
+<p><b>405 или 429.</b> Проверьте адрес и метод запроса. Ответ 405 с HTML от CloudFront может означать временную блокировку всего IP, включая публичные запросы. Приостановите запросы и новые подключения всех процессов на этом IP минимум на 60 секунд. Если <code>Retry-After</code> больше, дождитесь указанного срока. Сохраните исправные подключения.</p>
+<p><b>Потеря связи.</b> Приостановите стратегию до восстановления данных. Автоматического переключения торговли на REST нет. Сверьте хеши и исполнения до новых действий. Не повторяйте неподтверждённую команду.</p>
+<p><b>Аварийная отмена.</b> Заранее проверьте резервный ключ в режиме <code>cancel_only=True</code>. Он зависит от доступности биржи и сети. Отмена заявки не закрывает позицию. Для срочного закрытия проверьте текущую позицию в интерфейсе Lighter и убедитесь, что заявка только уменьшает её.</p>
+<p><b>Конфликт истории.</b> Пустые данные о позиции до сделки клиент дополняет автоматически. Если разошлись суммы, сохраните журналы и <a href="https://github.com/Swarm-AI-Labs/sparkling-lighter/blob/main/Для%20специалиста/sparkling-lighter-fund/references/integration.md#восстановление-агрегатов">сверьте историю по инструкции ↗</a>.</p>
+</section>
+<footer><span>Core Mainnet · 22 декабря 2026</span><a href="#top">К началу ↑</a></footer>
+</main></body></html>

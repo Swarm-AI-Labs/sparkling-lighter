@@ -185,6 +185,7 @@ class HistoryTests(unittest.TestCase):
             (dict(code=429, retry_after=90), 90),
             (HTTPError("mock", 429, "busy", {"Retry-After": "90"}, None), 90),
             (dict(code=405), 60),
+            (dict(code=405, retry_after=3), 60),
             (dict(code=23000), 60),
             (dict(code=503), 5),
             (HTTPError("mock", 503, "busy", {"Retry-After": "bad"}, None), 5),

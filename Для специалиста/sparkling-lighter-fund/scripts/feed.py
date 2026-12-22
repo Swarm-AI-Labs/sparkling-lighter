@@ -564,6 +564,14 @@ class Stream:
             payload = {"code": None, "error": True}
         else:
             payload = {**parts[-1], "code": code}
+            # Optional observations may be sent on the WS envelope instead of data.
+            # Do not infer a maximum or grant permission to trade from a counter.
+            for field in ("remaining_send_tx", "remaining_cancel_tx", "volume_quota_remaining"):
+                readings = [p[field] for p in parts if field in p]
+                if readings and all(type(v) is int and v >= 0 and v == readings[0] for v in readings):
+                    payload[field] = readings[0]
+                else:
+                    payload.pop(field, None)
             if hashes:
                 payload["tx_hash"] = hashes[0]
             if errors:

@@ -1,13 +1,14 @@
 """Fund SDK adapter for Lighter Core perps. Call await connect() inside the event loop."""
 
 import asyncio
+import sqlite3
 from contextlib import asynccontextmanager
 from sparkling_terms import CHAIN_ID, NETWORK
 from lighter.nonce_manager import OptimisticNonceManager
 import time
 import json
 import fcntl
-from feed import Stream, NotReady, Rejected, UnknownOutcome
+from feed import Stream, NotReady, Rejected, UnknownOutcome, Throttled
 from history import Ledger, drain_task
 from lighter.models.resp_send_tx import RespSendTx
 from lighter.models.resp_send_tx_batch import RespSendTxBatch
@@ -37,23 +38,30 @@ class TradingUnavailable(RuntimeError):
     """Authentication still permits a private cancellation session."""
 
 
+def _read_metadata(path, **params):
+    result = request(path, **params)
+    if isinstance(result, dict) and result.get("code") in (405, 429, 23000):
+        raise Throttled("Lighter temporarily limited account verification.")
+    return result
+
+
 def _verify(index, token):
-    info = request("/api/v1/accountLimits", auth=token, account_index=index)
+    info = _read_metadata("/api/v1/accountLimits", auth=token, account_index=index)
     if info.get("code") != 200 or not fee_eligible(info.get("user_tier") or ""):
         raise TradingUnavailable(
             "Client tier ineligible or unverified for partner fees. Stop and check setup."
         )
-    result = request("/api/v1/account", auth=token, by="index", value=index)
+    result = _read_metadata("/api/v1/account", auth=token, by="index", value=index)
     if (
         result.get("code") != 200
         or not result.get("accounts")
         or int(result["accounts"][0]["index"]) != index
     ):
-        raise RuntimeError("Account unconfirmed.")
+        raise TradingUnavailable("Account unconfirmed.")
     expiry = valid_until(result["accounts"][0], int(time.time() * 1000), TERMS)
     if not expiry:
         raise TradingUnavailable("Sparkling approval insufficient. Run setup in Terminal.")
-    books = request("/api/v1/orderBooks", auth=token)
+    books = _read_metadata("/api/v1/orderBooks", auth=token)
     markets = frozenset(
         int(row["market_id"])
         for row in books.get("order_books", [])
@@ -144,6 +152,7 @@ class SignerClient(lighter.SignerClient):
         # The stream exposes only the most recent receipt. Keep failures until
         # all affected ACKs are durably quarantined, independent of that cache.
         self._failed_acks = {}
+        self._unsent = set()
         self._worker = None
         self._wake = asyncio.Event()
         self.stream.submission_busy = self._submission_lock.locked
@@ -177,9 +186,17 @@ class SignerClient(lighter.SignerClient):
             if not self._reserve:
                 try:
                     await self._verify_trading(token)
-                except (TradingUnavailable, OSError) as exc:
-                    self.stream.retry_verification = isinstance(exc, OSError)
-                    if getattr(exc, "code", None) in (405, 429):
+                except (
+                    TradingUnavailable,
+                    OSError,
+                    Throttled,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    AttributeError,
+                ) as exc:
+                    self.stream.retry_verification = isinstance(exc, (OSError, Throttled))
+                    if isinstance(exc, Throttled) or getattr(exc, "code", None) in (405, 429):
                         self.stream._retry_delay = 60
                     self.stream.last_error = type(exc).__name__
             if self._verified and set(self.stream.markets) - self._verified[2]:
@@ -205,7 +222,7 @@ class SignerClient(lighter.SignerClient):
 
     async def _read_nonce(self, token):
         reply = await asyncio.to_thread(
-            request,
+            _read_metadata,
             "/api/v1/nextNonce",
             auth=token,
             account_index=self.account_index,
@@ -261,12 +278,17 @@ class SignerClient(lighter.SignerClient):
             self._worker = asyncio.create_task(self._reconcile_events())
 
     async def _reconcile_events(self):
+        attempts = 0
         while self._wake.is_set():
             try:
                 await self.reconcile_pending()
             except Exception as exc:
                 # The durable marker or refresh barrier remains set on failure.
                 self.stream.last_error = f"Nonce reconciliation: {type(exc).__name__}"
+                if self._unsent and isinstance(exc, sqlite3.OperationalError) and attempts < 3:
+                    await asyncio.sleep(0.1 * 2**attempts)
+                    attempts += 1
+                    self._wake.set()
 
     def _terminal(self, tx, digest, nonce):
         return self._matches(tx, digest, nonce) and type(tx.get("status")) is int and tx["status"] in (0, 2)
@@ -340,10 +362,29 @@ class SignerClient(lighter.SignerClient):
                     await self._mark(missing, missing.values())
             self._settling = {}
 
+    async def _clear_unsent(self):
+        # Only the path before stream.rpc can establish non-delivery. Never
+        # reconstruct this evidence from a missing venue receipt on restart.
+        self._unsent.intersection_update(self.unresolved)
+        if self._unsent:
+            collisions = self._unsent.intersection(self.stream.txs) | self._unsent.intersection(
+                self._conflicts
+            )
+            for h in collisions:
+                self._conflicts[h] = self.unresolved[h]
+            safe = self._unsent - collisions
+            if safe:
+                try:
+                    await self._resolve(safe)
+                finally:
+                    self._unsent.intersection_update(self.unresolved)
+            self._unsent.clear()
+
     async def reconcile_pending(self, *, lookup=False):
         """Check account_tx, optionally querying missing receipts by hash. Never replay."""
         async with self._submission_lock:
             self._wake.clear()
+            await self._clear_unsent()
             if self._conflicts:
                 self._refresh = True
                 await self.ledger.run(
@@ -418,6 +459,11 @@ class SignerClient(lighter.SignerClient):
             self._reset_nonce(nonce)
             self._refresh = False
             return True
+
+    @property
+    def approval_expires_at_ms(self):
+        """UTC expiry of the last verified approval, or None when unverified."""
+        return self._verified[1] if self._verified else None
 
     @property
     def trading_ready(self):
@@ -674,10 +720,19 @@ class SignerClient(lighter.SignerClient):
                     self.stream.cancel_only or not self._verified or self._verified[1] <= time.time() * 1000
                 ):
                     raise NotReady("Approval expired during journal write")
-            except BaseException:
+            except BaseException as failure:
                 self._reset_nonce(self._next)
-                if self.unresolved:
-                    await self._resolve(hashes)
+                self._unsent.update(set(hashes).intersection(self.unresolved))
+                try:
+                    await self._clear_unsent()
+                except sqlite3.Error:
+                    self._schedule_check()
+                    if isinstance(failure, asyncio.CancelledError):
+                        raise failure
+                    raise NotReady("Nothing sent. Waiting for local journal cleanup.") from None
+                except asyncio.CancelledError:
+                    self._schedule_check()
+                    raise
                 raise
             self._signed = {k: v for k, v in self._signed.items() if v[1] > nonces[-1]}
             try:
@@ -757,6 +812,11 @@ async def _check():
         if client.unresolved:
             raise UnknownOutcome("Outstanding transactions")
         if not client.trading_ready:
+            if client.stream.last_error == "History unavailable (AggregateConflict)":
+                raise SystemExit(
+                    "Aggregate conflict. Check the export and references/integration.md "
+                    "before running sh scripts/setup.sh --repair-aggregates."
+                )
             raise NotReady("Cancellation only. Check account and approval.")
         print(
             f"Verified | WebSocket ready | account {client.account_index} | {NETWORK} | Sparkling {INTEGRATOR} | maker/taker {INTEGRATOR_FEE} ticks"

@@ -5,8 +5,8 @@ cd "$(dirname "$0")"
 unset PYTHONPATH PYTHONHOME
 export PYTHONNOUSERSITE=1 PIP_CONFIG_FILE=/dev/null
 case "${1-}" in
-  ""|--status|--prepare|--backfill) ;;
-  *) echo "Usage: sh setup.sh [--prepare | --status | --backfill]"; exit 2 ;;
+  ""|--status|--prepare|--backfill|--repair-aggregates) ;;
+  *) echo "Usage: sh setup.sh [--prepare | --status | --backfill | --repair-aggregates]"; exit 2 ;;
 esac
 [ "$#" -le 1 ] || exit 2
 py=.venv/bin/python
@@ -32,4 +32,5 @@ fi
 [ "${1-}" != "--prepare" ] || exit 0
 "$py" -B sparkling_terms.py
 if [ "${1-}" = "--backfill" ]; then exec "$py" -B backfill.py; fi
+if [ "${1-}" = "--repair-aggregates" ]; then exec "$py" -B backfill.py --repair-aggregates; fi
 exec "$py" -B onboard.py "$@"

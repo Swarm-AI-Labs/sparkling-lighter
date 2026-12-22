@@ -76,12 +76,17 @@ def group_key(row):
     return order, row["type"], row["role"]
 
 
+OPTIONAL_BEFORE = ("position_size_before", "entry_quote_before")
+
+
 def check_revision(old, new):
+    """Return the canonical row, preserving known metadata for the same revision."""
     for name in ("market_id", "first_trade_id"):
         if name in old and name in new and identifier(old[name]) != identifier(new[name]):
             raise AggregateConflict(f"Conflicting aggregate {name}")
     if int(old["last_trade_id"]) != int(new["last_trade_id"]):
-        return
+        return new
+    merged = old
     for name in (
         "fill_count",
         "size",
@@ -95,11 +100,20 @@ def check_revision(old, new):
         "fee_asset_id",
         "allocated_margin_usdc_before",
         "allocated_margin_usdc_after",
-        "position_size_before",
-        "entry_quote_before",
+        *OPTIONAL_BEFORE,
     ):
         left, right = old.get(name), new.get(name)
         if left is None and right is None:
+            continue
+        if name in OPTIONAL_BEFORE and (left is None or right is None):
+            known = right if left is None else left
+            try:
+                if not Decimal(str(known)).is_finite():
+                    raise InvalidOperation
+            except InvalidOperation:
+                raise AggregateConflict(f"Invalid aggregate {name}") from None
+            if left is None:
+                merged = {**merged, name: right}
             continue
         try:
             a, b = Decimal(str(left)), Decimal(str(right))
@@ -108,6 +122,7 @@ def check_revision(old, new):
         except InvalidOperation:
             pass
         raise AggregateConflict(f"Conflicting aggregate {name}. Reconcile history before continuing.")
+    return merged
 
 
 class Ledger:
@@ -274,7 +289,7 @@ class Ledger:
             version = self._version()
             return version, (self.recent(False, 10000), self.recent(True, 10000))
 
-    def apply(self, fills, groups, started=None, *, group_high=0, ordered=False):
+    def apply(self, fills, groups, started=None, *, group_high=0, ordered=False, repair=False):
         with self.db as db:
             # A context manager alone doesn't start a transaction before SELECT.
             # Serialize revision comparisons and updates even for group-only batches.
@@ -289,6 +304,16 @@ class Ledger:
                     "INSERT OR IGNORE INTO fills(market,id,ts,row) VALUES (?,?,?,?)",
                     (int(r["market_id"]), str(trade_id(r)), int(r["timestamp"]), json.dumps(r)),
                 )
+            if repair:
+                # A full venue export must cover every stored identity and revision.
+                # Archive and replacement commit together, without touching pending.
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS aggregate_archive "
+                    "(repair INTEGER, id TEXT, kind TEXT, role TEXT, last TEXT, ts INTEGER, row TEXT)"
+                )
+                revision = db.execute("SELECT COALESCE(MAX(repair),0)+1 FROM aggregate_archive").fetchone()[0]
+                db.execute("INSERT INTO aggregate_archive SELECT ?, * FROM grouped", (revision,))
+                db.execute("DELETE FROM grouped")
             for r in groups:
                 if int(r["account_index"]) != self.account:
                     raise ValueError("Unexpected aggregate account")
@@ -298,14 +323,47 @@ class Ledger:
                     "SELECT last,row FROM grouped WHERE id=? AND kind=? AND role=?", key
                 ).fetchone()
                 if prev:
-                    check_revision(json.loads(prev[1]), r)
-                    if int(prev[0]) >= last:
+                    old = json.loads(prev[1])
+                    r = check_revision(old, r)
+                    if int(prev[0]) > last or r is old:
                         continue
+                    if int(prev[0]) == last:
+                        # The incremental WS tail normally ignores an equal ID.
+                        # Reload the committed snapshot after metadata enrichment.
+                        before = None
                 db.execute(
                     "INSERT OR REPLACE INTO grouped VALUES (?,?,?,?,?,?)",
                     (*key, str(last), int(r["last_timestamp"]), json.dumps(r)),
                 )
 
+            if repair:
+                missing = db.execute(
+                    "SELECT 1 FROM aggregate_archive a LEFT JOIN grouped g USING(id,kind,role) "
+                    "WHERE a.repair=? AND (g.last IS NULL OR length(g.last)<length(a.last) "
+                    "OR (length(g.last)=length(a.last) AND g.last<a.last)) LIMIT 1",
+                    (revision,),
+                ).fetchone()
+                if missing:
+                    raise AggregateConflict(
+                        "Incomplete or stale aggregate export. Previous history retained."
+                    )
+                # A repair may change actual totals, but it must not discard
+                # known before-position data merely because REST omits it.
+                pairs = db.execute(
+                    "SELECT a.row,g.row FROM aggregate_archive a JOIN grouped g USING(id,kind,role,last) "
+                    "WHERE a.repair=?",
+                    (revision,),
+                )
+                for previous, current in pairs:
+                    old, row = json.loads(previous), json.loads(current)
+                    known = {
+                        k: old[k] for k in OPTIONAL_BEFORE if row.get(k) is None and old.get(k) is not None
+                    }
+                    if known:
+                        db.execute(
+                            "UPDATE grouped SET row=? WHERE id=? AND kind=? AND role=?",
+                            (json.dumps({**row, **known}), *group_key(row)),
+                        )
             # A live update can arrive ahead of missing groups, so only REST
             # recovery can advance this checkpoint. Commit it with its rows.
             if group_high:
@@ -466,7 +524,7 @@ class HistoryRetry(RuntimeError):
 def _retry_delay(value, code, attempt, *, backfill):
     throttled = code in _HISTORY_THROTTLES
     if backfill:
-        default = (30 if throttled else 1) * 2**attempt
+        default = 60 if throttled else 2**attempt
     else:
         default = 60 if throttled else 5
     if value is None:
@@ -483,7 +541,7 @@ def _retry_delay(value, code, attempt, *, backfill):
         raise RuntimeError("Invalid Retry-After for history request") from None
     if backfill and delay > 60:
         raise RuntimeError("Backfill paused. Retry-After exceeds 60 seconds")
-    return max(1, delay)
+    return max(60 if code == 405 else 1, delay)
 
 
 def _history_page(path, token, params, *, backfill):

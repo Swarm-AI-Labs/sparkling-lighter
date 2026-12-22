@@ -110,6 +110,20 @@ class TestTier(unittest.TestCase):
         self.client.sign_approve_integrator.assert_not_called()
         self.client.send_tx.assert_not_called()
 
+    def test_expiring_approval_and_zero_quota_are_visible(self):
+        import time
+
+        self.api.return_value = dict(limits("plus"), volume_quota_remaining=0)
+        self.client_state["approved_integrators"][0]["approval_expiry"] = int(time.time() * 1000) + o.DAY_MS
+        with (
+            patch("lighter.SignerClient", return_value=self.client),
+            patch.object(o, "saved", return_value=(INDEX, 100, "test-key")),
+        ):
+            asyncio.run(o.main(["--status"]))
+        self.assertIn("within 14 days", self.output.getvalue())
+        self.assertIn("volume quota remaining: 0", self.output.getvalue())
+        self.client.sign_approve_integrator.assert_not_called()
+
     def test_approval_keeps_tier(self):
         sdk = Mock()
         sdk.SignerClient.return_value = self.client

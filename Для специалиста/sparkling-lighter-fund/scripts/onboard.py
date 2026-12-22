@@ -27,7 +27,11 @@ from sparkling_terms import load, NETWORK, CHAIN_ID, PERPS_FEE_TICKS
 TERMS = load()
 INTEGRATOR, INTEGRATOR_FEE = TERMS.integrator_account_index, PERPS_FEE_TICKS
 
-get = request
+
+def get(path, **params):
+    return authed(path, None, **params)
+
+
 saved = credentials
 DAY_MS = 24 * 3600 * 1000
 SLOTS = range(100, 250)  # Lighter's own apps hold 0-3, the Sparkling app 251-252
@@ -55,10 +59,23 @@ def approval(account, now_ms):
         and live.get("approval_expiry", 0) > now_ms + 14 * DAY_MS
     ):
         return None
-    # An approval replaces the last one, so no limit and no expiry goes below the live one.
+    # Preserve the live expiry. The owner chooses caps separately before signing.
     kw = {k: max(v, live.get(k, 0)) for k, v in OURS.items()}
     kw["approval_expiry"] = max(now_ms + 365 * DAY_MS, live.get("approval_expiry", 0))
     return kw
+
+
+def choose_caps(proposed):
+    if all(proposed[k] == v for k, v in OURS.items()):
+        return proposed
+    print("Current higher limits would be renewed:", proposed)
+    print("STANDARD sets perps to 50/50 and spot to 0/0 ticks. This may affect other integrations.")
+    answer = input("Type KEEP to retain the proposed caps or STANDARD to lower them: ").strip()
+    if answer == "KEEP":
+        return proposed
+    if answer == "STANDARD":
+        return {**proposed, **OURS}
+    sys.exit("Approval cancelled. Limits unchanged.")
 
 
 def used_slots(keys, account_index=None):
@@ -113,9 +130,21 @@ def exclusive_slot(index, slot):
 
 def authed(path, auth, form=None, **params):
     try:
-        return request(path, auth=auth, form=form, **params)
+        reply = request(path, auth=auth, form=form, **params)
     except urllib.error.HTTPError as e:
-        sys.exit(f"HTTP {e.code} on {path}. Check status before retrying.")
+        code = e.code
+        e.close()
+        if code not in (405, 429):
+            sys.exit(f"HTTP {code} on {path}. Check status before retrying.")
+    else:
+        code = reply.get("code") if isinstance(reply, dict) else None
+        if code not in (405, 429, 23000):
+            return reply
+    sys.exit(
+        f"Lighter {code} on {path}. Possible shared IP or API limit. "
+        "Pause requests from this IP for at least 60 seconds, respect longer Retry-After, "
+        "then run sh scripts/setup.sh --status. Do not resubmit automatically."
+    )
 
 
 def account(index):
@@ -149,6 +178,9 @@ def fee_eligible(tier):
 
 def show_tier(index, info):
     print(f"Lighter Core account {index} | tier {info.get('user_tier_name') or info['user_tier']}")
+    quota = info.get("volume_quota_remaining")
+    if type(quota) is int and quota >= 0:
+        print(f"Lighter volume quota remaining: {quota}")
     maker, taker = (info.get(f"current_{side}_fee_tick") for side in ("maker", "taker"))
     if type(maker) is int and type(taker) is int:
         print(f"Lighter fees in bps: maker {maker / 100:g}, taker {taker / 100:g}")
@@ -334,6 +366,11 @@ async def main(args=None):
         check_tier(c, index, slot)
         state = account(index)
         expires = valid_until(state, now, TERMS)
+        if expires and expires <= now + 14 * DAY_MS:
+            print(
+                "WARNING: approval expires within 14 days at",
+                time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(expires / 1000)),
+            )
         if readonly:
             print(
                 "Sparkling approval active."
@@ -343,15 +380,16 @@ async def main(args=None):
             if not expires:
                 sys.exit("Not ready. Run sh setup.sh in your terminal.")
         else:
-            kw = approval(state, now)
-            if kw:
-                if args:
-                    sys.exit("Approval required or due for renewal. Run sh setup.sh.")
+            proposed = approval(state, now)
+            if proposed:
+                kw = choose_caps(proposed)
                 print(
                     f"Account {index} | Sparkling {INTEGRATOR} | proposed approval limits in ticks and expiry in Unix ms"
                 )
                 print(kw)
-                print("100 ticks = 1 bp. New approvals last 365 days. Higher existing limits are preserved.")
+                print(
+                    "100 ticks = 1 bp. New approvals last 365 days. Check the selected limits before signing."
+                )
                 if input("Type APPROVE to authorize these caps: ").strip() != "APPROVE":
                     sys.exit("Approval cancelled. Tier unchanged.")
                 if not secret:
@@ -371,7 +409,7 @@ async def main(args=None):
                         sys.exit("Unreconciled trading nonce. Verify this key before setup.")
                     # Compare using the original timestamp so a longer user prompt
                     # does not change the proposed one-year expiry.
-                    if approval(account(index), now) != kw:
+                    if approval(account(index), now) != proposed:
                         sys.exit("Approval terms changed during setup. Review the current limits again.")
                     kind, payload, digest, err = c.sign_approve_integrator(
                         eth_private_key=secret,
