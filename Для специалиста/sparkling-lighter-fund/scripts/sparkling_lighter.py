@@ -8,7 +8,7 @@ import time
 import json
 import fcntl
 from feed import Stream, NotReady, Rejected, UnknownOutcome
-from history import Ledger
+from history import Ledger, drain_task
 from lighter.models.resp_send_tx import RespSendTx
 from lighter.models.resp_send_tx_batch import RespSendTxBatch
 
@@ -292,6 +292,17 @@ class SignerClient(lighter.SignerClient):
         for h in affected:
             self._accepted.pop(h, None)
 
+    async def _quarantine_failed_acks(self):
+        # The socket cache can overwrite a failure before the worker runs.
+        for h, n in self._accepted.items():
+            tx = self.stream.txs.get(h)
+            if self._terminal(tx, h, n) and tx["status"] == 0:
+                self._failed_acks[h] = n
+        if self._failed_acks:
+            self._refresh = True
+            first = min(self._failed_acks.values())
+            await self._quarantine({h: n for h, n in self._accepted.items() if n >= first})
+
     async def _release_checked(self, pending, results, nonce, *, rejected=False):
         # Keep correlation on the event loop even after SQLite has deleted
         # pending but before control resumes here. The resolving table protects
@@ -339,23 +350,12 @@ class SignerClient(lighter.SignerClient):
                     self.ledger.flag_conflicts, self.slot, self._conflicts.copy(), journal=True
                 )
                 await self._quarantine(self._conflicts.copy())
-            first_failure = min(self._failed_acks.values(), default=None)
-            if first_failure is not None:
-                # Quarantine before considering the latest receipt. A failure
-                # followed by an intermediate status still requires a lookup.
-                await self._quarantine({h: n for h, n in self._accepted.items() if n >= first_failure})
-            first_failure = None
+            await self._quarantine_failed_acks()
             for h, n in list(self._accepted.items()):
                 tx = self.stream.txs.get(h)
-                if self._terminal(tx, h, n):
-                    if tx["status"] == 2:
-                        self._floor = max(self._floor, n + 1)
-                        del self._accepted[h]
-                    else:
-                        first_failure = n if first_failure is None else min(n, first_failure)
-            if first_failure is not None:
-                self._refresh = True
-                await self._quarantine({h: n for h, n in self._accepted.items() if n >= first_failure})
+                if self._terminal(tx, h, n) and tx["status"] == 2:
+                    self._floor = max(self._floor, n + 1)
+                    del self._accepted[h]
             if not self.unresolved and not self._refresh:
                 return True
             token = self._auth_token()
@@ -483,16 +483,7 @@ class SignerClient(lighter.SignerClient):
                 await self._quarantine(dict(zip(hashes, nonces)))
                 self._schedule_check()
 
-        recovery = asyncio.create_task(persist())
-        cancelled = False
-        while not recovery.done():
-            try:
-                await asyncio.shield(recovery)
-            except asyncio.CancelledError:
-                cancelled = True
-        recovery.result()
-        if cancelled:
-            raise asyncio.CancelledError
+        await drain_task(persist())
 
     async def acknowledge_reconciled(self, hashes):
         """Operator-only. Call after independent reconciliation, then close and reconnect."""
@@ -525,9 +516,20 @@ class SignerClient(lighter.SignerClient):
                     await self.ledger.run(
                         self.ledger.flag_conflicts, self.slot, self._conflicts.copy(), journal=True
                     )
+                if getattr(self, "_failed_acks", None):
+                    await self._quarantine_failed_acks()
                 self._closed_pending = self.unresolved
-                await self.ledger.run(self.ledger.close)
-                self.ledger = None
+                try:
+                    await self.ledger.run(self.ledger.close)
+                finally:
+                    # Ledger.close closes its handles even when SQLite cannot
+                    # retire a marker. Let a new client reconcile that marker.
+                    self.ledger = None
+                    await self._close_transport()
+            return
+        await self._close_transport()
+
+    async def _close_transport(self):
         if self._lock_file:
             self._lock_file.close()
             self._lock_file = None

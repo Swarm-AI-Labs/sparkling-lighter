@@ -1,6 +1,7 @@
 """Offline regression checks for the five additional 1.7.0 audit scenarios."""
 
 import asyncio
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -108,6 +109,40 @@ class Audit(f.Trading):
             f"Ready despite a superseded failure. Remaining ACKs={len(self.c._accepted)}, pending={len(self.c.unresolved)}",
         )
 
+    async def test_busy_cleanup_releases_slot_and_preserves_marker(self):
+        _, resp, _ = await self.c.cancel_order(0, 1)
+        self.emit_tx(resp.tx_hash, 0, nonce=7)
+        await self.c._worker
+        ledger = self.c.ledger
+        ledger.journal.execute("PRAGMA busy_timeout=1")
+        other = sqlite3.connect(ledger.folder / f"pending-{f.ACCOUNT}.db")
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            with self.assertRaises(sqlite3.OperationalError):
+                await self.c.close()
+        finally:
+            other.close()
+        self.assertIsNone(self.c._lock_file)
+        copy = history.Ledger(f.ACCOUNT, self.root.name)
+        self.addCleanup(copy.close)
+        copy.load_pending(f.SLOT)
+        self.assertIn(resp.tx_hash, copy.conflicts)
+
+    async def test_close_before_failure_worker(self):
+        await self.c.cancel_order(0, 1)
+        await self.c.cancel_order(0, 2)
+        accepted = self.c._accepted.copy()
+        first = next(iter(accepted))
+        with patch.object(self.c, "_schedule_check"):
+            self.emit_tx(first, 0, nonce=7)
+            self.emit_tx(first, 1, nonce=7)
+            await self.c.close()
+        copy = history.Ledger(f.ACCOUNT, self.root.name)
+        self.addCleanup(copy.close)
+        copy.load_pending(f.SLOT)
+        self.assertEqual(copy.outstanding(), accepted)
+        self.assertEqual(sorted(accepted.values()), [7, 8])
+
     async def test_restart_at_last_commit(self):
         # Copy committed data at the crash boundary. No process is killed.
         _, resp, _ = await self.c.create_order(**self.order_params())
@@ -142,6 +177,7 @@ class Audit(f.Trading):
                 await asyncio.wait_for(self.c._worker, 3)
             self.assertTrue(self.c.unresolved)
             ack, floor = reloaded.load_pending(f.SLOT)
+            self.assertIn(resp.tx_hash, reloaded.conflicts)
             has_marker = resp.tx_hash in ack or resp.tx_hash in reloaded.outstanding()
             self.assertTrue(has_marker or floor >= 8, f"Restart snapshot has no marker and floor={floor}")
 

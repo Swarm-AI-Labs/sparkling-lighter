@@ -4,6 +4,8 @@ import asyncio
 import json
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -314,6 +316,37 @@ class HistoryTests(unittest.TestCase):
 
 
 class StartupRecovery(unittest.IsolatedAsyncioTestCase):
+    async def test_disconnect_during_http_wait_preserves_cooldown(self):
+        from feed import Stream
+
+        with tempfile.TemporaryDirectory() as root:
+            ledger = Ledger(1, root)
+            stream = Stream(1, ledger)
+            started, release = asyncio.Event(), threading.Event()
+            loop = asyncio.get_running_loop()
+
+            def response(*args, **kwargs):
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(3):
+                    raise RuntimeError("latch")
+                return dict(code=429, retry_after=90)
+
+            try:
+                with patch("history.request", side_effect=response) as request:
+                    task = asyncio.create_task(stream._recover_history("token"))
+                    await asyncio.wait_for(started.wait(), 2)
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    release.set()
+                    with self.assertRaises(HistoryRetry):
+                        await asyncio.wait_for(task, 2)
+                    self.assertGreater(stream._history_retry_at - time.monotonic(), 85)
+                    self.assertEqual(request.call_count, 1)
+            finally:
+                release.set()
+                await stream.close()
+                ledger.close()
+
     async def test_cooldown_survives_socket_loss_then_restores_trading(self):
         from feed import NotReady, Stream
         from test_stream import Socket

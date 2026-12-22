@@ -6,6 +6,7 @@ import json
 import logging
 import random
 import sqlite3
+import threading
 import time
 import uuid
 from decimal import Decimal
@@ -13,7 +14,7 @@ from types import SimpleNamespace
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-from history import recover, trade_id, group_key, group_watermark, AggregateConflict, HistoryRetry
+from history import drain_task, recover, trade_id, group_key, group_watermark, AggregateConflict, HistoryRetry
 
 from sparkling_terms import WS_URL as URL, NETWORK
 
@@ -323,6 +324,21 @@ class Stream:
             self._history_dirty = not self._history_queue.empty()
             self.notify()
 
+    async def _recover_history(self, token):
+        checkpoint = await self.ledger.run(self.ledger.checkpoint)
+        stop = threading.Event()
+        try:
+            # A disconnect stops pagination, but the current HTTP response can
+            # still impose a cooldown on the next socket.
+            return await drain_task(
+                asyncio.to_thread(recover, self.account, token, checkpoint, stop=stop),
+                on_cancel=stop.set,
+            )
+        except HistoryRetry as exc:
+            self._retry_delay = max(self._retry_delay, exc.delay)
+            self._history_retry_at = time.monotonic() + self._retry_delay
+            raise
+
     async def session(self, ws, token):
         self._history_queue = asyncio.Queue(maxsize=256)
         self._history_dirty = False
@@ -367,9 +383,7 @@ class Stream:
                 return
             fills, groups = [], []
             if self.history:
-                fills, groups = await asyncio.to_thread(
-                    recover, self.account, token, await self.ledger.run(self.ledger.checkpoint)
-                )
+                fills, groups = await self._recover_history(token)
             if reader.done() or getattr(ws, "close_code", None) is not None:
                 raise NotReady("Disconnected during recovery")
             buffered, self.buffer = self.buffer, None
@@ -422,10 +436,7 @@ class Stream:
                     self.ready.set()
                 self.notify()
                 self.retry_verification = isinstance(exc, (HistoryRetry, OSError, sqlite3.OperationalError))
-                if isinstance(exc, HistoryRetry):
-                    self._retry_delay = max(self._retry_delay, exc.delay)
-                    self._history_retry_at = time.monotonic() + self._retry_delay
-                elif getattr(exc, "code", None) in (405, 429):
+                if getattr(exc, "code", None) in (405, 429):
                     self._retry_delay = 60
             if self.retry_verification:
                 await retry_when_idle()

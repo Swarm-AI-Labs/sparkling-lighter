@@ -16,6 +16,23 @@ from fund_config import request
 from sparkling_terms import NETWORK
 
 
+async def drain_task(work, *, on_cancel=None):
+    """Wait for the worker even across repeated cancellation of its caller."""
+    task = asyncio.create_task(work)
+    interrupted = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            interrupted = True
+            if on_cancel is not None:
+                on_cancel()
+    result = task.result()
+    if interrupted:
+        raise asyncio.CancelledError
+    return result
+
+
 def state_root(base=None):
     root = Path(
         base or os.environ.get("SPARKLING_STATE_DIR", "~/.local/state/sparkling-lighter-fund")
@@ -162,21 +179,18 @@ class Ledger:
     async def run(self, fn, *args, journal=False):
         """One writer per connection. Never release its lock with a thread still writing."""
         async with self._writes if journal else self._history:
-            task = asyncio.create_task(asyncio.to_thread(fn, *args))
-            interrupted = False
-            while not task.done():
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    interrupted = True
-            result = task.result()
-            if interrupted:
-                raise asyncio.CancelledError
-            return result
+            return await drain_task(asyncio.to_thread(fn, *args))
 
     def load_pending(self, slot):
         # The caller already owns the exclusive account+slot file lock.
         with self.journal as db:
+            # A crash can hide a newer receipt between the final disk write
+            # and the event-loop check. A stale failure cannot unlock this nonce.
+            db.execute(
+                "INSERT OR IGNORE INTO conflicts SELECT hash,slot,nonce FROM resolving "
+                "WHERE slot=? AND nonce>=COALESCE((SELECT floor FROM executed WHERE slot=?),0)",
+                (slot, slot),
+            )
             db.execute("INSERT OR IGNORE INTO pending SELECT * FROM conflicts WHERE slot=?", (slot,))
             db.execute("DELETE FROM accepted WHERE slot=? AND hash IN (SELECT hash FROM conflicts)", (slot,))
             db.execute("INSERT OR IGNORE INTO pending SELECT * FROM resolving WHERE slot=?", (slot,))
@@ -504,7 +518,7 @@ def _history_page(path, token, params, *, backfill):
         time.sleep(delay)
 
 
-def history_pages(account, token, checkpoint, grouped, *, backfill=False):
+def history_pages(account, token, checkpoint, grouped, *, backfill=False, stop=None):
     high, ts = checkpoint[:2]
     group_high = checkpoint[2] if len(checkpoint) > 2 else 0
     path = "/api/v1/aggregatedTrades" if grouped else "/api/v1/trades"
@@ -517,6 +531,8 @@ def history_pages(account, token, checkpoint, grouped, *, backfill=False):
     for page in itertools.count() if backfill else range(25):
         if page:
             time.sleep(1.0 if backfill else 0.35)
+        if stop is not None and stop.is_set():
+            return
         reply = _history_page(path, token, params, backfill=backfill)
         if not isinstance(reply.get("trades"), list):
             raise RuntimeError("History unavailable")
@@ -542,11 +558,11 @@ def history_pages(account, token, checkpoint, grouped, *, backfill=False):
     raise RuntimeError("History gap exceeds recovery budget. Run sh scripts/setup.sh --backfill")
 
 
-def recover(account, token, checkpoint, *, backfill=False):
+def recover(account, token, checkpoint, *, backfill=False, stop=None):
     """Cold start takes one page. Later recoveries overlap durable checkpoints."""
 
     def read(grouped):
-        pages = history_pages(account, token, checkpoint, grouped, backfill=backfill)
+        pages = history_pages(account, token, checkpoint, grouped, backfill=backfill, stop=stop)
         return [row for page in pages for row in page]
 
     return read(False), read(True)
