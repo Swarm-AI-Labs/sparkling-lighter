@@ -29,7 +29,7 @@ async def watch(account, market):
             print("WS book updated. No order sent.")
         finally:
             await stream.close()
-            ledger.db.close()
+            ledger.close()
 
 
 if __name__ == "__main__":

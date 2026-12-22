@@ -1,6 +1,8 @@
 """Offline regression suite. No live credentials, sockets, HTTP submissions or orders."""
 
 import asyncio
+import sqlite3
+from websockets.exceptions import ConnectionClosedError
 import json
 import tempfile
 import unittest
@@ -10,7 +12,7 @@ TEST_ID, TEST_FEE = load()
 from unittest.mock import patch
 
 import lighter
-from feed import Book, NotReady, UnknownOutcome
+from feed import Rejected, Book, NotReady, UnknownOutcome
 from history import Ledger, recover
 from sparkling_lighter import API, SignerClient
 
@@ -106,9 +108,7 @@ class Socket:
             hashes = ["wrong"]
         await self.queue.put(dict(id="stray", data=dict(code=200, tx_hash="other")))
         await self.queue.put(
-            dict(
-                type=msg["type"], id=data["id"], data=dict(code=200, tx_hash=hashes if batch else hashes[0])
-            )
+            dict(type=msg["type"], id=data["id"], data=dict(code=200, tx_hash=hashes if batch else hashes[0]))
         )
 
 
@@ -142,7 +142,7 @@ class Trading(unittest.IsolatedAsyncioTestCase):
         self.history.reset_mock()
 
     async def test_local_rejection_preserves_cancel_nonce(self):
-        for args in ({"integrator_taker_fee": TEST_FEE+1}, {"integrator_account_index": TEST_ID+1}):
+        for args in ({"integrator_taker_fee": TEST_FEE + 1}, {"integrator_account_index": TEST_ID + 1}):
             with self.assertRaises(ValueError):
                 await self.c.create_order(
                     0,
@@ -157,6 +157,216 @@ class Trading(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.ws.commands)
         self.assertFalse(self.c.unresolved)
         await self.c.cancel_order(0, 2)
+        self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_correlated_rejection_then_cancel(self):
+        for code in (21739, 21301, 23000, 21104):
+
+            async def reject(frame):
+                ident = json.loads(frame)["data"]["id"]
+                if code == 21739:
+                    self.c.stream.reply({"error": {"code": code, "id": ident}})
+                else:
+                    self.c.stream.reply({"id": ident, "code": code})
+
+            with patch.object(self.ws, "send", reject), self.assertRaises(Rejected) as cm:
+                await self.c.create_order(
+                    0,
+                    1,
+                    100,
+                    300000,
+                    False,
+                    self.c.ORDER_TYPE_LIMIT,
+                    self.c.ORDER_TIME_IN_FORCE_GOOD_TILL_TIME,
+                )
+            self.assertEqual(cm.exception.code, code)
+            self.assertFalse(self.c.unresolved)
+            self.assertFalse(self.c._signed)
+            self.assertEqual(self.c.nonce_manager.nonce[SLOT], 6)
+        await self.c.cancel_order(0, 25)
+        self.assertEqual(self.ws.commands[-1]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_ambiguous_server_error_is_not_rejection(self):
+        async def error(frame):
+            ident = json.loads(frame)["data"]["id"]
+            self.c.stream.reply({"id": ident, "error": {"code": 29500}})
+
+        with patch.object(self.ws, "send", error), self.assertRaises(UnknownOutcome):
+            await self.c.cancel_order(0, 1)
+        self.assertEqual(list(self.c.unresolved.values()), [7])
+
+    async def test_busy_pending_rolls_back(self):
+        db = self.c.ledger.journal
+        self.assertGreaterEqual(db.execute("PRAGMA busy_timeout").fetchone()[0], 1000)
+        db.execute("PRAGMA busy_timeout=1")
+        other = sqlite3.connect(db.execute("PRAGMA database_list").fetchone()[2])
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            with self.assertRaises(sqlite3.OperationalError):
+                await self.c.cancel_order(0, 1)
+            self.assertFalse(self.ws.commands)
+            self.assertFalse(self.c._signed)
+            self.assertFalse(self.c.unresolved)
+            self.assertEqual(self.c.nonce_manager.nonce[SLOT], 6)
+        finally:
+            other.close()
+        await self.c.cancel_order(0, 2)
+        self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_batch_mark_failure_drops_signatures(self):
+        pairs = [self.c.sign_cancel_order(0, n, nonce=n, api_key_index=SLOT) for n in (7, 8)]
+        with patch.object(self.c.ledger, "mark", side_effect=sqlite3.OperationalError("locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                await self.c.send_tx_batch([x[0] for x in pairs], [x[1] for x in pairs])
+        self.assertFalse(self.ws.commands)
+        self.assertFalse(self.c._signed)
+        await self.c.cancel_order(0, 3)
+        self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_history_lock_does_not_block_cancel(self):
+        other = sqlite3.connect(self.c.ledger.db.execute("PRAGMA database_list").fetchone()[2])
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            await self.c.cancel_order(0, 3)
+            self.assertEqual(len(self.ws.commands), 1)
+        finally:
+            other.close()
+
+    def emit_tx(self, digest, status, **fields):
+        self.c.stream.apply(
+            dict(
+                type="update/account_tx",
+                channel=f"account_tx:{ACCOUNT}",
+                txs=[dict(hash=digest, status=status, **fields)],
+            )
+        )
+
+    async def test_wait_for_late_execution(self):
+        started = asyncio.Event()
+
+        async def slow_send(frame):
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch.object(self.ws, "send", slow_send):
+            task = asyncio.create_task(self.c.cancel_order(0, 1))
+            await asyncio.wait_for(started.wait(), 1)
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(task, 0.02)
+        (digest,) = self.c.unresolved
+        self.emit_tx(digest, 1)
+        await self.c._worker
+        self.assertTrue(self.c.unresolved)
+        self.emit_tx(digest, 2, api_key_index=SLOT + 1)
+        await self.c._worker
+        self.assertTrue(self.c.unresolved)
+        self.emit_tx(digest, 2, api_key_index=SLOT)
+        await self.c._worker
+        self.assertTrue(self.c.unresolved, "stale nextNonce must not unlock an executed tx")
+        self.http.side_effect = lambda *a, **k: dict(code=200, nonce=8)
+        self.emit_tx(digest, 2, api_key_index=SLOT, account_index=ACCOUNT, nonce=7)
+        await self.c._worker
+        self.assertFalse(self.c.unresolved)
+        await self.c.cancel_order(0, 2)
+        self.assertEqual([x["data"]["tx_info"]["Nonce"] for x in self.ws.commands], [8])
+
+    async def test_event_before_connection_closed(self):
+        async def fail(frame):
+            (digest,) = self.c.unresolved
+            self.emit_tx(digest, 0)
+            raise ConnectionClosedError(None, None)
+
+        with patch.object(self.ws, "send", fail), self.assertRaises(UnknownOutcome):
+            await self.c.cancel_order(0, 1)
+        await self.c._worker
+        self.assertFalse(self.c.unresolved)
+        await self.c.cancel_order(0, 2)
+        self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_consumed_failure_by_hash_after_disconnect(self):
+        async def fail(frame):
+            raise ConnectionClosedError(None, None)
+
+        with patch.object(self.ws, "send", fail), self.assertRaises(UnknownOutcome):
+            await self.c.cancel_order(0, 1)
+        (h,) = self.c.unresolved
+        self.http.side_effect = [dict(code=21500)]
+        self.assertFalse(await self.c.reconcile_pending(lookup=True))
+        self.http.side_effect = [dict(code=200, hash=h, status=0), dict(code=200, nonce=8)]
+        self.assertTrue(await self.c.reconcile_pending(lookup=True))
+        await self.c.cancel_order(0, 2)
+        self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 8)
+
+    async def test_partial_batch_needs_all_receipts(self):
+        self.c.ledger.mark(["a", "b"], SLOT, [7, 8])
+        self.emit_tx("a", 2)
+        await self.c._worker
+        self.assertEqual(len(self.c.unresolved), 2)
+        self.http.side_effect = lambda *a, **k: dict(code=200, nonce=8)
+        self.emit_tx("b", 0)
+        await self.c._worker
+        self.assertFalse(self.c.unresolved)
+        await self.c.cancel_order(0, 4)
+        self.assertEqual(self.ws.commands[-1]["data"]["tx_info"]["Nonce"], 8)
+
+    async def test_sequencer_failure_after_ack(self):
+        await self.c.cancel_order(0, 1)
+        (h,) = self.c._accepted
+        self.emit_tx(h, 0)
+        await self.c._worker
+        await self.c.cancel_order(0, 2)
+        self.assertEqual([x["data"]["tx_info"]["Nonce"] for x in self.ws.commands], [7, 7])
+
+    async def test_reconnect_after_ack_without_execution(self):
+        await self.c.cancel_order(0, 1)
+        (digest,) = self.c._accepted
+        await self.c._prepare()
+        self.assertEqual(self.c.unresolved, {digest: 7})
+        with self.assertRaises(UnknownOutcome):
+            await self.c.cancel_order(0, 2)
+        self.emit_tx(digest, 0)
+        await self.c._worker
+        await self.c.cancel_order(0, 3)
+        self.assertEqual(self.ws.commands[-1]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_api_batch_rejection_releases_all_nonces(self):
+        async def reject(frame):
+            self.c.stream.reply({"id": json.loads(frame)["data"]["id"], "error": {"code": 21739}})
+
+        pairs = [self.c.sign_cancel_order(0, n, nonce=n, api_key_index=SLOT) for n in (7, 8)]
+        with patch.object(self.ws, "send", reject), self.assertRaises(Rejected):
+            await self.c.send_tx_batch([x[0] for x in pairs], [x[1] for x in pairs])
+        self.assertFalse(self.c.unresolved)
+        self.assertFalse(self.c._signed)
+        await self.c.cancel_order(0, 2)
+        self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_unmatched_error_never_releases_nonce(self):
+        async def error(frame):
+            self.c.stream.reply({"id": json.loads(frame)["data"]["id"], "code": 21739, "tx_hash": "other"})
+
+        with patch.object(self.ws, "send", error), self.assertRaises(UnknownOutcome):
+            await self.c.cancel_order(0, 1)
+        self.assertTrue(self.c.unresolved)
+        self.emit_tx("unrelated", 2)
+        self.assertFalse(await self.c.reconcile_pending())
+
+    async def test_wait_for_late_rejection(self):
+        sent = asyncio.get_running_loop().create_future()
+
+        async def submit(frame):
+            sent.set_result(json.loads(frame)["data"]["id"])
+
+        with patch.object(self.ws, "send", submit):
+            task = asyncio.create_task(self.c.cancel_order(0, 9))
+            ident = await asyncio.wait_for(sent, 1)
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(task, 0.02)
+        self.assertTrue(self.c.unresolved)
+        self.c.stream.reply({"id": ident, "error": {"code": 21739}})
+        await self.c._worker
+        self.assertFalse(self.c.unresolved)
+        await self.c.cancel_order(0, 10)
         self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 7)
 
     async def test_parallel_cancels(self):
@@ -222,7 +432,7 @@ class Trading(unittest.IsolatedAsyncioTestCase):
             self.c.stream.snapshot()
         second = Ledger(ACCOUNT, self.root.name)
         self.assertEqual(second.pending(SLOT), self.c.unresolved)
-        second.db.close()
+        second.close()
 
     async def test_fill_merge(self):
         c = self.c.stream
@@ -296,9 +506,7 @@ class Trading(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(bool(stream.orders), status == "open")
         stream.apply(
-            dict(
-                type="update/account_tx", channel=f"account_tx:{ACCOUNT}", txs=[dict(hash="test", status=2)]
-            )
+            dict(type="update/account_tx", channel=f"account_tx:{ACCOUNT}", txs=[dict(hash="test", status=2)])
         )
         self.assertEqual(stream.txs["test"]["status"], 2)
 

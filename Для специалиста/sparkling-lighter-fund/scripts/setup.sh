@@ -2,17 +2,34 @@
 set -eu
 umask 077
 cd "$(dirname "$0")"
+unset PYTHONPATH PYTHONHOME
+export PYTHONNOUSERSITE=1 PIP_CONFIG_FILE=/dev/null
 case "${1-}" in
-  ""|--status|--prepare|--plus) ;;
-  *) echo "Usage: sh setup.sh [--prepare | --status | --plus]"; exit 2 ;;
+  ""|--status|--prepare|--plus|--backfill) ;;
+  *) echo "Usage: sh setup.sh [--prepare | --status | --plus | --backfill]"; exit 2 ;;
 esac
 [ "$#" -le 1 ] || exit 2
-if [ ! -x .venv/bin/python ] || ! cmp -s requirements.txt .venv/fund-installed.txt || [ "${1-}" = "--prepare" ]; then
+py=.venv/bin/python
+marker=.venv/fund-installed.txt
+installed() { [ -x "$py" ] && cat build.lock requirements.txt | cmp -s - "$marker"; }
+locked_install() {
+  "$py" -I -m pip --isolated --disable-pip-version-check install --index-url https://pypi.org/simple \
+    --require-hashes --no-cache-dir --no-compile --no-build-isolation --force-reinstall \
+    --only-binary=:all: "$@"
+}
+if ! installed || [ "${1-}" = "--prepare" ]; then
   python3 -c 'import sys; sys.exit(sys.version_info < (3,10))' || { echo "Use Python 3.10+"; exit 1; }
-  [ -x .venv/bin/python ] || python3 -m venv .venv
-  .venv/bin/python -m pip install -q --disable-pip-version-check -r requirements.txt
-  cp requirements.txt .venv/fund-installed.txt
+  [ -x "$py" ] || python3 -m venv .venv
+  : > "$marker"
+  locked_install -r build.lock
+  locked_install --no-binary=lighter-sdk -r requirements.txt
+  "$py" -I -m pip --isolated --disable-pip-version-check check
+  "$py" -I verify_signers.py
+  cat build.lock requirements.txt > "$marker"
+else
+  "$py" -I verify_signers.py
 fi
 [ "${1-}" != "--prepare" ] || exit 0
-.venv/bin/python -B sparkling_terms.py
-exec .venv/bin/python -B onboard.py "$@"
+"$py" -B sparkling_terms.py
+if [ "${1-}" = "--backfill" ]; then exec "$py" -B backfill.py; fi
+exec "$py" -B onboard.py "$@"

@@ -9,6 +9,7 @@ import uuid
 from decimal import Decimal
 from types import SimpleNamespace
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 
 from history import recover
 
@@ -19,6 +20,66 @@ PRIVATE = ("account_all_orders", "account_tx")
 
 class NotReady(RuntimeError):
     pass
+
+
+# Lighter's documented API-side validation errors. Don't treat arbitrary
+# 4xx/5xx, "tx not found", serialization failures or future codes as rejection.
+API_REJECTIONS = frozenset(
+    {
+        400,
+        403,
+        405,
+        422,
+        429,
+        20001,
+        20008,
+        20011,
+        20012,
+        20013,
+        20558,
+        *range(21100, 21164),
+        *range(21200, 21235),
+        21236,
+        *range(21300, 21306),
+        21307,
+        21308,
+        21309,
+        21400,
+        21401,
+        21501,
+        *range(21504, 21509),
+        *range(21511, 21517),
+        *range(21518, 21522),
+        *range(21700, 21730),
+        *range(21733, 21746),
+        21747,
+        21748,
+        21751,
+        21752,
+        21753,
+        23000,
+        30000,
+        30001,
+        30007,
+        30008,
+        30009,
+        30010,
+        30013,
+    }
+)
+
+
+def rejected(result):
+    code = result.get("code")
+    return type(code) is int and not result.get("tx_hash") and code in API_REJECTIONS
+
+
+class Rejected(RuntimeError):
+    """Correlated API rejection before queueing. No nonce was consumed."""
+
+    def __init__(self, code):
+        self.code = code
+        super().__init__(f"Lighter rejected the request (code {code})")
 
 
 class UnknownOutcome(RuntimeError):
@@ -86,6 +147,9 @@ class Stream:
         self.channels.update(f"order_book:{m}" for m in self.markets)
         self.ready, self.signal = asyncio.Event(), asyncio.Event()
         self.pending = {}
+        self.on_tx = None
+        self.on_refusal = None
+        self._last_request = None
         self.generation = self.revision = 0
         self.ws = self.runner = self.last_error = None
 
@@ -169,7 +233,7 @@ class Stream:
                         self.ws = None
             except Exception as exc:
                 self.last_error = type(exc).__name__
-                if isinstance(exc, NotReady):
+                if isinstance(exc, NotReady) or "recovery budget" in str(exc):
                     self.last_error = str(exc)
                 if time.monotonic() - started > 60:
                     delay = 1
@@ -288,6 +352,8 @@ class Stream:
         elif name == "account_tx":
             for tx in rows(msg.get("txs")):
                 self.txs[tx["hash"]] = tx
+                if self.on_tx:
+                    self.on_tx(tx)
                 if len(self.txs) > 500:
                     self.txs.pop(next(iter(self.txs)))
         elif name == "order_book":
@@ -303,38 +369,58 @@ class Stream:
         payload = msg.get("data") or msg.get("result") or msg
         if isinstance(payload, str):
             payload = json.loads(payload)
-        ident = msg.get("id") or payload.get("id")
         err = msg.get("error") or payload.get("error")
+        detail = err if isinstance(err, dict) else {}
+        ids = [x for x in (msg.get("id"), payload.get("id"), detail.get("id")) if x is not None]
+        if len(set(ids)) > 1:
+            raise NotReady("Conflicting WebSocket reply identifiers")
+        ident = ids[0] if ids else None
+        last = self._last_request
+        correlated = last is not None and ident == last[0]
         if err:
-            code = err.get("code") if isinstance(err, dict) else None
-            if code in (23000, 429, 405):
-                raise Throttled("WS throttled")
-            if ident in self.pending:
-                payload = {"code": code, "message": "Rejected by Lighter"}
-            else:
+            code = detail.get("code", payload.get("code"))
+            if ident not in self.pending and not correlated:
+                if code in (23000, 429, 405):
+                    raise Throttled("WS throttled")
                 raise NotReady(f"WebSocket error {code}")
+            payload = {
+                "code": code,
+                "tx_hash": payload.get("tx_hash") or msg.get("tx_hash") or detail.get("tx_hash"),
+                "error": True,
+            }
+        if correlated:
+            self._last_request = None
+            if self.on_refusal and rejected(payload):
+                self.on_refusal(last[1])
         future = self.pending.get(ident)
         if future and not future.done():
             future.set_result(payload)
 
     async def rpc(self, command, payload, expected, timeout=10):
         self.require()
+        socket = self.ws
         ident = uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self.pending[ident] = future
+        # The signer serializes RPCs. Retain only the last ID and hashes so a
+        # definitive rejection can arrive after caller cancellation.
+        self._last_request = (ident, expected)
 
         async def submit():
-            await self.ws.send(json.dumps(dict(type=command, data=dict(id=ident, **payload))))
+            await socket.send(json.dumps(dict(type=command, data=dict(id=ident, **payload))))
             return await future
 
         try:
             result = await asyncio.wait_for(submit(), timeout)
-            if result.get("code") != 200 or result.get("tx_hash") != expected:
-                raise UnknownOutcome(
-                    f"Unverified acknowledgement (code {result.get('code')}). Reconcile hashes."
-                )
+            code = result.get("code")
+            # Only a correlated API business refusal is definitive. Gateway failures,
+            # missing codes and contradictory hashes never release a nonce.
+            if rejected(result):
+                raise Rejected(code)
+            if code != 200 or result.get("error") or result.get("tx_hash") != expected:
+                raise UnknownOutcome(f"Unverified acknowledgement (code {code}). Reconcile hashes.")
             return result
-        except (asyncio.TimeoutError, OSError) as exc:
+        except (asyncio.TimeoutError, OSError, ConnectionClosed) as exc:
             raise UnknownOutcome("No acknowledgement. Check pending hashes before continuing.") from exc
         finally:
             self.pending.pop(ident, None)

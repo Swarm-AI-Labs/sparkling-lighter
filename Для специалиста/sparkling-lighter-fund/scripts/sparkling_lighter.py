@@ -7,7 +7,7 @@ import time
 import json
 import fcntl
 from pathlib import Path
-from feed import Stream, NotReady, UnknownOutcome
+from feed import Stream, NotReady, Rejected, UnknownOutcome
 from history import Ledger
 from lighter.models.resp_send_tx import RespSendTx
 from lighter.models.resp_send_tx_batch import RespSendTxBatch
@@ -61,8 +61,11 @@ class _WsNonces(OptimisticNonceManager):
         async with super().lock(api_key):
             client = self.client
             client.stream.require()
-            if client.unresolved:
-                raise UnknownOutcome("Reconcile pending transactions before using this key")
+            if client.unresolved or client._refresh or client._wake.is_set():
+                await client.reconcile_pending()
+                if client.unresolved or client._refresh or client._wake.is_set():
+                    raise UnknownOutcome("Reconcile pending transactions before using this key")
+                client.stream.require()
             before = self.nonce[api_key]
             generation = client.stream.generation
             try:
@@ -98,6 +101,13 @@ class SignerClient(lighter.SignerClient):
         self._signed = {}
         self._submission_lock = asyncio.Lock()
         self.stream = Stream(self.account_index, self.ledger, markets, prepare=self._prepare)
+        self._refresh = False
+        self._accepted = {}
+        self._worker = None
+        self._wake = asyncio.Event()
+        self.stream.on_tx = self._on_tx
+        self.stream.on_refusal = self._on_refusal
+        self._refused = set()
         self.order_api = self.stream
         self.nonce_manager = _WsNonces(self)
         try:
@@ -113,20 +123,125 @@ class SignerClient(lighter.SignerClient):
             token = await self.verify()
             if set(self.stream.markets) - self._verified[2]:
                 raise ValueError("Invalid perp market")
-            result = await asyncio.to_thread(
-                request,
-                "/api/v1/nextNonce",
-                auth=token,
-                account_index=self.account_index,
-                api_key_index=self.slot,
-            )
-            if result.get("code") != 200 or type(result.get("nonce")) is not int:
-                raise RuntimeError("Cannot verify nonce")
-            if hasattr(self, "_next") and result["nonce"] < self._next and not self.unresolved:
-                raise NotReady("Server nonce behind acknowledged submissions")
-            self._next = result["nonce"]
-            self.nonce_manager.nonce[self.slot] = self._next - 1
+            nonce = await self._read_nonce(token)
+            if hasattr(self, "_next") and nonce < self._next:
+                # A sequencer failure may have rolled the cursor back while offline.
+                # Preserve the affected ACKs as unknown so the socket can reconnect
+                # and receive account_tx without making those nonces reusable.
+                affected = {h: n for h, n in self._accepted.items() if n >= nonce}
+                pending = self.unresolved
+                if nonce not in affected.values() and nonce not in pending.values() and not self._refresh:
+                    raise NotReady("Server nonce behind acknowledged submissions")
+                missing = {h: n for h, n in affected.items() if h not in pending}
+                if missing:
+                    self.ledger.mark(missing, self.slot, missing.values())
+                for h in affected:
+                    del self._accepted[h]
+            self._reset_nonce(nonce)
+            self._refresh = False
             return token
+
+    async def _read_nonce(self, token):
+        reply = await asyncio.to_thread(
+            request,
+            "/api/v1/nextNonce",
+            auth=token,
+            account_index=self.account_index,
+            api_key_index=self.slot,
+        )
+        if reply.get("code") != 200 or type(reply.get("nonce")) is not int or reply["nonce"] < 0:
+            raise NotReady("Cannot verify nonce")
+        return reply["nonce"]
+
+    def _reset_nonce(self, nonce):
+        self._signed.clear()
+        self._next = nonce
+        self.nonce_manager.nonce[self.slot] = nonce - 1
+
+    def _on_tx(self, tx):
+        # The reader must not await the submission lock: it also delivers RPC replies.
+        h = tx["hash"]
+        if h not in self._accepted and h not in self.unresolved:
+            return
+        # Block a new reservation immediately, even before the worker gets the lock.
+        if tx.get("status") == 0 and h in self._accepted and self._terminal(tx, h, self._accepted[h]):
+            self._refresh = True
+        self._schedule_check()
+
+    def _on_refusal(self, expected):
+        self._refused = set(expected if isinstance(expected, list) else [expected])
+        self._schedule_check()
+
+    def _schedule_check(self):
+        self._wake.set()
+        if self._worker is None or self._worker.done():
+            self._worker = asyncio.create_task(self._reconcile_events())
+
+    async def _reconcile_events(self):
+        while self._wake.is_set():
+            try:
+                await self.reconcile_pending()
+            except Exception as exc:
+                # The durable marker or refresh barrier remains set on failure.
+                self.stream.last_error = f"Nonce reconciliation: {type(exc).__name__}"
+
+    def _terminal(self, tx, digest, nonce):
+        if not isinstance(tx, dict) or tx.get("hash") != digest:
+            return False
+        if type(tx.get("status")) is not int or tx["status"] not in (0, 2):
+            return False
+        for key, value in (
+            ("account_index", self.account_index),
+            ("api_key_index", self.slot),
+            ("nonce", nonce),
+        ):
+            if key in tx and str(tx[key]) != str(value):
+                return False
+        return True
+
+    async def reconcile_pending(self, *, lookup=False):
+        """Check account_tx, optionally querying missing receipts by hash. Never replay."""
+        async with self._submission_lock:
+            self._wake.clear()
+            for h, n in list(self._accepted.items()):
+                tx = self.stream.txs.get(h)
+                if self._terminal(tx, h, n):
+                    if tx["status"] == 0:
+                        self._refresh = True
+                    del self._accepted[h]
+            pending = self.unresolved
+            if pending and self._refused == set(pending) and not self._refused.intersection(self.stream.txs):
+                # Late API rejection has no account_tx. Check the server cursor
+                # before releasing a reservation abandoned by wait_for.
+                self._refresh = True
+                self.ledger.resolve(pending)
+                pending = {}
+            if not pending and not self._refresh:
+                return True
+            token, error = self.create_auth_token_with_expiry(api_key_index=self.slot)
+            if error or not token:
+                raise NotReady("Cannot authorize nonce reconciliation")
+            executed = []
+            for h, n in pending.items():
+                tx = self.stream.txs.get(h)
+                if lookup and not self._terminal(tx, h, n):
+                    tx = await asyncio.to_thread(request, "/api/v1/tx", auth=token, by="hash", value=h)
+                    if tx.get("code") != 200:
+                        return False
+                if not self._terminal(tx, h, n):
+                    return False
+                if tx["status"] == 2:
+                    executed.append(n)
+            nonce = await self._read_nonce(token)
+            if pending and nonce < min(pending.values()):
+                return False
+            if any(n >= nonce for n in executed) or any(n >= nonce for n in self._accepted.values()):
+                return False
+            self._reset_nonce(nonce)
+            if pending:
+                self.ledger.resolve(pending)
+            self._refresh = False
+            return True
 
     @property
     def unresolved(self):
@@ -145,8 +260,12 @@ class SignerClient(lighter.SignerClient):
     async def close(self):
         if self.stream:
             await self.stream.close()
+        worker = getattr(self, "_worker", None)
+        if worker is not None:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
         if self.ledger:
-            self.ledger.db.close()
+            self.ledger.close()
             self.ledger = None
         if self._lock_file:
             self._lock_file.close()
@@ -170,7 +289,7 @@ class SignerClient(lighter.SignerClient):
     def _fields(self, markets, kw):
         if self.stream:
             self.stream.require()
-            if self.unresolved:
+            if self.unresolved or self._refresh:
                 raise UnknownOutcome("Reconcile pending transactions before trading")
         if not self._verified:
             raise RuntimeError("Start a verified connection before signing.")
@@ -185,14 +304,10 @@ class SignerClient(lighter.SignerClient):
         return {**kw, **OURS}
 
     def sign_create_order(self, market_index, *args, **kw):
-        return self._track(
-            super().sign_create_order(market_index, *args, **self._fields([market_index], kw))
-        )
+        return self._track(super().sign_create_order(market_index, *args, **self._fields([market_index], kw)))
 
     def sign_modify_order(self, market_index, *args, **kw):
-        return self._track(
-            super().sign_modify_order(market_index, *args, **self._fields([market_index], kw))
-        )
+        return self._track(super().sign_modify_order(market_index, *args, **self._fields([market_index], kw)))
 
     def sign_create_grouped_orders(
         self,
@@ -260,7 +375,7 @@ class SignerClient(lighter.SignerClient):
             raise ValueError("Invalid transaction count")
         async with self._submission_lock:
             self.stream.require()
-            if self.unresolved:
+            if self.unresolved or self._refresh:
                 raise UnknownOutcome("Resolve earlier submission before using this key")
             keys = list(zip(kinds, infos))
             if any(k not in self._signed for k in keys):
@@ -284,14 +399,41 @@ class SignerClient(lighter.SignerClient):
                 )
             else:
                 command, payload = "jsonapi/sendtx", dict(tx_type=kinds[0], tx_info=json.loads(infos[0]))
-            self.ledger.mark(hashes, self.slot, nonces)
+            try:
+                self._refused.clear()
+                self.ledger.mark(hashes, self.slot, nonces)
+            except Exception:
+                # No network call has happened. Discard the whole signing reservation.
+                self._reset_nonce(self._next)
+                raise
             for k in keys:
                 del self._signed[k]
-            result = await self.stream.rpc(command, payload, hashes if batch else hashes[0])
+            try:
+                result = await self.stream.rpc(command, payload, hashes if batch else hashes[0])
+            except Rejected as exc:
+                if any(h in self.stream.txs for h in hashes):
+                    raise UnknownOutcome(
+                        "Conflicting receipt and rejection. Check transaction hashes."
+                    ) from exc
+                self._reset_nonce(self._next)
+                self._refresh = self._refresh or exc.code in (21104, 21105)
+                self.ledger.resolve(hashes)
+                raise
+            # A cancellation/timeout before this point intentionally leaves the
+            # entire batch journalled. account_tx can arrive before or after ACK.
             self._next += len(keys)
             self.nonce_manager.nonce[self.slot] = max(self._next - 1, self.nonce_manager.nonce[self.slot])
-            response = (RespSendTxBatch if batch else RespSendTx).from_dict(result)
-            self.ledger.resolve(hashes)
+            self._accepted.update(zip(hashes, nonces))
+            for h in hashes:
+                if h in self.stream.txs:
+                    self._on_tx(self.stream.txs[h])
+            while len(self._accepted) > 500:
+                self._accepted.pop(next(iter(self._accepted)))
+            try:
+                response = (RespSendTxBatch if batch else RespSendTx).from_dict(result)
+                self.ledger.resolve(hashes)
+            except Exception as exc:
+                raise UnknownOutcome("Accepted, local confirmation failed. Do not retry.") from exc
             return response
 
 

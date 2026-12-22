@@ -1,5 +1,6 @@
 """One private SQLite ledger per Core account. No credentials or signed payloads."""
 
+import itertools
 import json
 import os
 import sqlite3
@@ -23,7 +24,10 @@ class Ledger:
         path = folder / f"core-{int(account)}.db"
         if path.is_symlink():
             raise PermissionError("Invalid history file")
-        self.db = sqlite3.connect(path, timeout=0.1)
+        journal = folder / f"pending-{int(account)}.db"
+        if journal.is_symlink():
+            raise PermissionError("Invalid pending file")
+        self.db = sqlite3.connect(path, timeout=5)
         path.chmod(0o600)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
@@ -33,8 +37,41 @@ class Ledger:
             row TEXT, PRIMARY KEY(id,kind,role));
         CREATE INDEX IF NOT EXISTS group_time ON grouped(ts);
         CREATE TABLE IF NOT EXISTS sync(started INTEGER);
-        CREATE TABLE IF NOT EXISTS pending(hash TEXT PRIMARY KEY, slot INTEGER, nonce INTEGER);
         """)
+        self.journal = sqlite3.connect(journal, timeout=5)
+        journal.chmod(0o600)
+        try:
+            self.journal.execute("PRAGMA journal_mode=WAL")
+            self.journal.execute("PRAGMA synchronous=FULL")
+            self.journal.execute(
+                "CREATE TABLE IF NOT EXISTS pending(hash TEXT PRIMARY KEY, slot INTEGER, nonce INTEGER)"
+            )
+            self._migrate()
+        except BaseException:
+            self.close()
+            raise
+
+    def _migrate(self):
+        # Serialize upgrades. Commit the new copy before dropping legacy rows.
+        # A crash in between can only leave duplicates, never a lost marker.
+        legacy = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending'"
+        if not self.db.execute(legacy).fetchone():
+            return
+        with self.db as old:
+            old.execute("BEGIN IMMEDIATE")
+            if not old.execute(legacy).fetchone():
+                return
+            with self.journal as new:
+                new.execute("BEGIN IMMEDIATE")
+                for row in old.execute("SELECT hash,slot,nonce FROM pending"):
+                    new.execute("INSERT OR IGNORE INTO pending VALUES (?,?,?)", row)
+                    if new.execute("SELECT * FROM pending WHERE hash=?", (row[0],)).fetchone() != row:
+                        raise ValueError("Conflicting legacy transaction")
+            old.execute("DROP TABLE pending")
+
+    def close(self):
+        self.journal.close()
+        self.db.close()
 
     def checkpoint(self):
         row = self.db.execute("SELECT started FROM sync").fetchone()
@@ -86,20 +123,20 @@ class Ledger:
         return [(cursor, json.loads(row)) for cursor, row in self.db.execute(sql, (after, limit))]
 
     def pending(self, slot):
-        return dict(self.db.execute("SELECT hash,nonce FROM pending WHERE slot=?", (slot,)))
+        return dict(self.journal.execute("SELECT hash,nonce FROM pending WHERE slot=?", (slot,)))
 
     def mark(self, hashes, slot, nonces):
-        with self.db as db:
+        with self.journal as db:
             db.executemany(
                 "INSERT INTO pending VALUES (?,?,?)", [(h, slot, n) for h, n in zip(hashes, nonces)]
             )
 
     def resolve(self, hashes):
-        with self.db as db:
+        with self.journal as db:
             db.executemany("DELETE FROM pending WHERE hash=?", [(h,) for h in hashes])
 
 
-def recover(account, token, checkpoint):
+def recover(account, token, checkpoint, *, backfill=False):
     """Cold start takes one page. Later recoveries overlap the durable fill checkpoint."""
     high, ts = checkpoint
 
@@ -111,25 +148,27 @@ def recover(account, token, checkpoint):
         if not grouped:
             params.update(sort_by="trade_id", sort_dir="desc")
         rows, cursors = [], set()
-        for page in range(25):
+        for page in itertools.count() if backfill else range(25):
             if page:
-                time.sleep(0.35)
-            reply = request(path, auth=token, **params)
+                time.sleep(1.0 if backfill else 0.35)
+            reply = request(path, auth=token() if callable(token) else token, **params)
             if reply.get("code") != 200 or not isinstance(reply.get("trades"), list):
                 raise RuntimeError("History unavailable")
             batch = reply["trades"]
             rows.extend(batch)
             cursor = reply.get("next_cursor")
-            if not cursor or ts is None:
+            if not cursor or (ts is None and not backfill):
                 return rows
-            if not grouped and any(
-                trade_id(r) <= high or (not high and int(r["timestamp"]) < ts - 60000) for r in batch
+            if (
+                ts is not None
+                and not grouped
+                and any(trade_id(r) <= high or (not high and int(r["timestamp"]) < ts - 60000) for r in batch)
             ):
                 return rows
             if cursor in cursors or not batch:
                 raise RuntimeError("History cursor stalled")
             cursors.add(cursor)
             params["cursor"] = cursor
-        raise RuntimeError("History gap exceeds recovery budget")
+        raise RuntimeError("History gap exceeds recovery budget. Run sh scripts/setup.sh --backfill")
 
     return read(False), read(True)
