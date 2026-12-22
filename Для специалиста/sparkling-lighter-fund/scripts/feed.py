@@ -5,6 +5,7 @@ import copy
 import json
 import logging
 import random
+import sqlite3
 import time
 import uuid
 from decimal import Decimal
@@ -156,6 +157,9 @@ class Stream:
         self.channels = {f"{name}:{account}" for name in PUBLIC + (PRIVATE if prepare else ())}
         self.channels.update(f"order_book:{m}" for m in self.markets)
         self.cancel_only = False
+        self.retry_verification = False
+        self._retry_delay = 5
+        self.submission_busy = lambda: False
         self._full_channels = self.channels.copy()
         self.ready, self.signal = asyncio.Event(), asyncio.Event()
         self.pending = {}
@@ -375,10 +379,22 @@ class Stream:
             self.ready.set()
             self.notify()
 
+        async def retry_when_idle():
+            # The private socket remains usable during backoff. Do not start
+            # a planned reconnect while an order or cancellation is in flight.
+            await asyncio.sleep(self._retry_delay)
+            self._retry_delay = min(60, self._retry_delay * 2)
+            while self.pending or self.submission_busy():
+                await asyncio.sleep(0.1)
+            self.invalidate()
+            raise NotReady("Retrying trading checks after a transient failure")
+
         async def initialize():
             try:
                 await prime()
-                await self._write_history()
+                if not self.cancel_only:
+                    self._retry_delay = 5
+                    await self._write_history()
             except Exception as exc:
                 if (
                     not self.prepare
@@ -396,7 +412,12 @@ class Stream:
                     self.generation += 1
                     self.ready.set()
                 self.notify()
-                await asyncio.Future()  # cancelled when the private reader exits
+                self.retry_verification = isinstance(exc, (OSError, sqlite3.OperationalError))
+                if getattr(exc, "code", None) in (405, 429):
+                    self._retry_delay = 60
+            if self.retry_verification:
+                await retry_when_idle()
+            await asyncio.Future()  # cancelled when the private reader exits
 
         setup = asyncio.create_task(initialize())
         try:

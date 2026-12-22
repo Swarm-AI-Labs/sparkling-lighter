@@ -21,6 +21,105 @@ from test_stream import SLOT, ACCOUNT
 
 
 class Checks(f.Trading):
+    async def test_conflict_persists_across_restart_and_rest(self):
+        _, resp, _ = await self.c.create_order(**self.order_params())
+        h = resp.tx_hash
+        self.emit_tx(h, 2, nonce=8)
+        self.emit_tx(h, 0, nonce=7)
+        await self.c._worker
+        self.assertIn(h, self.c.unresolved)
+        self.assertFalse(self.c.trading_ready)
+        keys = self.c.api_key_dict.copy()
+        await self.c.close()
+        ws = f.Socket()
+        c = ws.client = SignerClient(url=API, account_index=ACCOUNT, api_private_keys=keys)
+        self.addAsyncCleanup(c.close)
+        self.http.side_effect = lambda path, **kw: (
+            dict(code=200, hash=h, nonce=7, status=0) if path.endswith("/tx") else f.fake(path, **kw)
+        )
+        with patch("feed.connect", return_value=ws):
+            await asyncio.wait_for(c.start([0], self.root.name), 3)
+            self.assertFalse(await c.reconcile_pending(lookup=True))
+            with self.assertRaises(feed.UnknownOutcome):
+                await c.cancel_order(0, 2)
+            self.assertFalse(ws.commands)
+
+    async def test_transient_history_retry(self):
+        first, second = f.Socket(), f.Socket()
+        key, _, error = f.lighter.create_api_key()
+        self.assertIsNone(error)
+        c = first.client = second.client = SignerClient(
+            url=API, account_index=ACCOUNT, api_private_keys={SLOT + 1: key}
+        )
+        self.addAsyncCleanup(c.close)
+        self.history.side_effect = [OSError("temporary"), ([], [])]
+        original_sleep = asyncio.sleep
+        delays = []
+
+        async def fast(seconds):
+            delays.append(seconds)
+            await original_sleep(0.02)
+
+        with patch("feed.connect", side_effect=[first, second]), patch("feed.asyncio.sleep", fast):
+            await asyncio.wait_for(c.start([0], self.root.name), 3)
+            self.assertFalse(c.trading_ready)
+
+            async def ready():
+                while not c.trading_ready:
+                    await original_sleep(0.01)
+
+            await asyncio.wait_for(ready(), 3)
+            self.assertEqual(delays[0], 5)
+            self.assertEqual(self.history.call_count, 2)
+
+    async def test_rejection_collision_and_cancel(self):
+        import threading
+
+        reached, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        resolve = self.c.ledger.resolve
+
+        def delayed(*args):
+            resolve(*args)
+            loop.call_soon_threadsafe(reached.set)
+            if not release.wait(5):
+                raise RuntimeError("Test latch timed out")
+
+        async def reject(frame):
+            self.c.stream.reply({"id": json.loads(frame)["data"]["id"], "error": {"code": 21600}})
+
+        with patch.object(self.ws, "send", reject), patch.object(self.c.ledger, "resolve", delayed):
+            task = asyncio.create_task(self.c.cancel_order(0, 3))
+            try:
+                await asyncio.wait_for(reached.wait(), 2)
+                (h,) = self.c.unresolved
+                self.emit_tx(h, 2, nonce=7)
+                task.cancel()
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        await self.c._worker
+        self.assertIn(h, self.c.unresolved)
+        self.assertIn(h, await self.c.interrupted_submissions())
+        self.assertFalse(self.c.trading_ready)
+
+    async def test_ack_write_failure_auto_reconciles(self):
+        import sqlite3
+
+        with (
+            patch.object(self.c.ledger, "acknowledge", side_effect=sqlite3.OperationalError("locked")),
+            self.assertRaises(feed.UnknownOutcome),
+        ):
+            await self.c.cancel_order(0, 2)
+        (h,) = self.c.unresolved
+        self.http.side_effect = lambda *a, **kw: dict(code=200, nonce=8)
+        self.emit_tx(h, 2, nonce=7)
+        await self.c._worker
+        self.assertFalse(self.c.unresolved)
+        self.assertTrue(self.c.trading_ready)
+        self.assertEqual((await self.c.interrupted_submissions())[h]["outcome"], "executed")
+
     async def test_cold_reserve_only_cancels(self):
         second = f.Socket()
         key, _, error = f.lighter.create_api_key()
@@ -449,6 +548,25 @@ class Store(unittest.TestCase):
         self.b = history.Ledger(ACCOUNT, self.root.name)
         self.addCleanup(self.a.close)
         self.addCleanup(self.b.close)
+
+    def test_incomplete_migration_blocks_reserve(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as root:
+            folder = history.state_root(root)
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with sqlite3.connect(folder / f"core-{ACCOUNT}.db") as db:
+                db.execute("CREATE TABLE pending(hash TEXT PRIMARY KEY,slot INTEGER,nonce INTEGER)")
+                db.execute("INSERT INTO pending VALUES ('old',?,7)", (SLOT,))
+            db.close()
+            (folder / f"pending-{ACCOUNT}.db").touch()
+            with self.assertRaises(RuntimeError):
+                history.Ledger(ACCOUNT, root, journal_only=True)
+            history.Ledger(ACCOUNT, root).close()
+            reserve = history.Ledger(ACCOUNT, root, journal_only=True)
+            self.addCleanup(reserve.close)
+            reserve.load_pending(SLOT)
+            self.assertEqual(reserve.outstanding(), {"old": 7})
 
     def test_conflicting_writers(self):
         self.a.apply([], [group(1)])

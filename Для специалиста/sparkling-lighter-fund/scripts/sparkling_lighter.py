@@ -136,12 +136,14 @@ class SignerClient(lighter.SignerClient):
         self._lock_file = (self.ledger.folder / f"{self.account_index}-{self.slot}.lock").open("a")
         fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self._accepted, self._floor = await self.ledger.run(self.ledger.load_pending, self.slot, journal=True)
+        self._conflicts = self.ledger.conflicts.copy()
         self._next = max(self._floor, max(self._accepted.values(), default=-1) + 1)
         self._signed = {}
         self.stream = Stream(self.account_index, self.ledger, markets, prepare=self._prepare)
         self._refresh = False
         self._worker = None
         self._wake = asyncio.Event()
+        self.stream.submission_busy = self._submission_lock.locked
         self.stream.on_tx = self._on_tx
         self.stream.on_refusal = self._on_refusal
         self._refused = set()
@@ -168,11 +170,15 @@ class SignerClient(lighter.SignerClient):
             self._signed.clear()
             self._verified = None
             token = self._auth_token()
+            self.stream.retry_verification = False
             if not self._reserve:
                 try:
                     await self._verify_trading(token)
                 except (TradingUnavailable, OSError) as exc:
-                    self.stream.last_error = str(exc)
+                    self.stream.retry_verification = isinstance(exc, OSError)
+                    if getattr(exc, "code", None) in (405, 429):
+                        self.stream._retry_delay = 60
+                    self.stream.last_error = type(exc).__name__
             if self._verified and set(self.stream.markets) - self._verified[2]:
                 self._verified = None
                 self.stream.last_error = "Invalid perp market"
@@ -218,10 +224,15 @@ class SignerClient(lighter.SignerClient):
             return
         # Block a new reservation immediately, even before the worker gets the lock.
         n = self._accepted.get(h, self.unresolved.get(h))
-        if self._terminal(tx, h, n):
+        if not self._matches(tx, h, n) or h in self._refused:
+            # Cache eviction, a second event or reconnect cannot erase this
+            # identity conflict before the reconciliation worker sees it.
+            self._conflicts[h] = n
+            self._refresh = True
+        elif self._terminal(tx, h, n):
             if tx["status"] == 2:
                 self._floor = max(self._floor, n + 1)
-                if h in self._accepted and not self._refresh:
+                if h in self._accepted and h not in self.unresolved and not self._refresh:
                     # Execution consumes all earlier numbers for this key. Persist
                     # the checkpoint with the next ACK. Until then the durable
                     # accepted row forces reconciliation after a process restart.
@@ -277,18 +288,31 @@ class SignerClient(lighter.SignerClient):
         for h in affected:
             self._accepted.pop(h, None)
 
-    async def _release_checked(self, pending, results, nonce):
+    async def _release_checked(self, pending, results, nonce, *, rejected=False):
         # Keep correlation on the event loop even after SQLite has deleted
         # pending but before control resumes here. The resolving table protects
         # a process restart during the same interval.
+        def changed():
+            if rejected:
+                return any(h in self.stream.txs or h in self._conflicts for h in pending)
+            return self._wake.is_set() or nonce < self._floor
+
         self._settling = pending
         released = False
         try:
             await self.ledger.run(self.ledger.stage_resolution, self.slot, pending, journal=True)
             await self._resolve(pending)
-            if not self._wake.is_set() and nonce >= self._floor:
+            if not changed():
                 await self.ledger.run(self.ledger.complete_resolution, self.slot, results, journal=True)
-                if not self._wake.is_set() and nonce >= self._floor:
+                if not changed():
+                    # Linearization point. Keep the durable recovery rows until
+                    # after this event-loop decision, including across crashes.
+                    self._settling = {}
+                    await self.ledger.run(
+                        self.ledger.commit_resolution, self.slot, tuple(pending), journal=True
+                    )
+                    for h in pending:
+                        self._conflicts.pop(h, None)
                     released = True
             return released
         finally:
@@ -302,6 +326,12 @@ class SignerClient(lighter.SignerClient):
         """Check account_tx, optionally querying missing receipts by hash. Never replay."""
         async with self._submission_lock:
             self._wake.clear()
+            if self._conflicts:
+                self._refresh = True
+                await self.ledger.run(
+                    self.ledger.flag_conflicts, self.slot, self._conflicts.copy(), journal=True
+                )
+                await self._quarantine(self._conflicts.copy())
             first_failure = None
             for h, n in list(self._accepted.items()):
                 tx = self.stream.txs.get(h)
@@ -320,7 +350,9 @@ class SignerClient(lighter.SignerClient):
             while True:
                 pending = self.unresolved
                 refused = bool(pending and self._refused == set(pending))
-                if refused and self._refused.intersection(self.stream.txs):
+                if refused and (
+                    self._refused.intersection(self.stream.txs) or self._refused.intersection(self._conflicts)
+                ):
                     return False
                 results = {}
                 for h, n in pending.items():
@@ -335,6 +367,8 @@ class SignerClient(lighter.SignerClient):
                         if tx.get("code") != 200:
                             return False
                     if not self._terminal(tx, h, n):
+                        return False
+                    if h in self._conflicts and (tx["status"] != 2 or "nonce" not in tx):
                         return False
                     results[h] = "executed" if tx["status"] == 2 else "failed"
                     if tx["status"] == 2:
@@ -393,7 +427,11 @@ class SignerClient(lighter.SignerClient):
 
     async def interrupted_submissions(self):
         """Hash-indexed outcomes retained across automatic settlement and restart."""
-        return await self.ledger.run(self.ledger.interruptions, self.slot, journal=True)
+        async with self._submission_lock:
+            results = await self.ledger.run(self.ledger.interruptions, self.slot, journal=True)
+            for h in self.unresolved.keys() & results.keys():
+                results[h]["outcome"] = None
+            return results
 
     async def acknowledge_interruptions(self, hashes):
         """Forget observed outcomes only. Never releases a pending nonce."""
@@ -433,6 +471,9 @@ class SignerClient(lighter.SignerClient):
             await self.ledger.run(
                 self.ledger.complete_resolution, self.slot, dict.fromkeys(hashes, "manual"), journal=True
             )
+            await self.ledger.run(self.ledger.commit_resolution, self.slot, tuple(hashes), journal=True)
+            for h in hashes:
+                self._conflicts.pop(h, None)
 
     async def close(self):
         if self.stream:
@@ -443,6 +484,10 @@ class SignerClient(lighter.SignerClient):
             await asyncio.gather(worker, return_exceptions=True)
         if self.ledger:
             async with self._submission_lock:
+                if getattr(self, "_conflicts", None):
+                    await self.ledger.run(
+                        self.ledger.flag_conflicts, self.slot, self._conflicts.copy(), journal=True
+                    )
                 self._closed_pending = self.unresolved
                 await self.ledger.run(self.ledger.close)
                 self.ledger = None
@@ -597,32 +642,40 @@ class SignerClient(lighter.SignerClient):
                 raise
             self._signed = {k: v for k, v in self._signed.items() if v[1] > nonces[-1]}
             try:
-                result = await self.stream.rpc(
-                    command,
-                    payload,
-                    hashes if batch else hashes[0],
-                    single_cancel=not batch and cancels[0] and "Index" in payload["tx_info"],
-                )
-            except Rejected as exc:
-                if any(h in self.stream.txs for h in hashes):
-                    raise UnknownOutcome(
-                        "Conflicting receipt and rejection. Check transaction hashes."
-                    ) from exc
-                self._reset_nonce(self._next)
-                self._refresh = self._refresh or exc.code in (21104, 21105)
                 try:
-                    await self._resolve(hashes)
-                except Exception as journal_error:
-                    raise Rejected(exc.code) from journal_error
-                if any(h in self.stream.txs for h in hashes):
-                    self._refresh = True
-                    await self._mark(hashes, nonces)
-                    raise UnknownOutcome("Receipt arrived during refusal cleanup") from exc
+                    result = await self.stream.rpc(
+                        command,
+                        payload,
+                        hashes if batch else hashes[0],
+                        single_cancel=not batch and cancels[0] and "Index" in payload["tx_info"],
+                    )
+                except Rejected as exc:
+                    self._reset_nonce(self._next)
+                    self._refresh = self._refresh or exc.code in (21104, 21105)
+                    if any(h in self.stream.txs for h in hashes):
+                        self._conflicts.update(zip(hashes, nonces))
+                    released = await self._release_checked(
+                        dict(zip(hashes, nonces)),
+                        dict.fromkeys(hashes, "rejected"),
+                        self._next,
+                        rejected=True,
+                    )
+                    if not released:
+                        self._refresh = True
+                        raise UnknownOutcome(
+                            "Conflicting receipt and rejection. Check transaction hashes."
+                        ) from exc
+                    raise
+            except Rejected:
                 raise
-            except (asyncio.CancelledError, UnknownOutcome) as exc:
-                exc.hashes = tuple(hashes)
+            except (asyncio.CancelledError, Exception) as exc:
                 await self._remember_interruption(hashes, nonces, kinds, infos)
-                raise
+                if isinstance(exc, (asyncio.CancelledError, UnknownOutcome)):
+                    exc.hashes = tuple(hashes)
+                    raise
+                error = UnknownOutcome("No reliable acknowledgement. Check transaction hashes.")
+                error.hashes = tuple(hashes)
+                raise error from exc
             # A cancellation/timeout before this point intentionally leaves the
             # entire batch journalled. account_tx can arrive before or after ACK.
             self._next += len(keys)
@@ -639,11 +692,17 @@ class SignerClient(lighter.SignerClient):
                 # If the commit won the race the caller still needs the hashes.
                 self._refresh = True
                 await self._quarantine(dict(zip(hashes, nonces)))
+                self._schedule_check()
                 await self._remember_interruption(hashes, nonces, kinds, infos)
                 raise
             except Exception as exc:
+                self._refresh = True
+                await self._quarantine(dict(zip(hashes, nonces)))
+                self._schedule_check()
                 await self._remember_interruption(hashes, nonces, kinds, infos)
-                raise UnknownOutcome("Accepted, local confirmation failed. Do not retry.") from exc
+                error = UnknownOutcome("Accepted, local confirmation failed. Do not retry.")
+                error.hashes = tuple(hashes)
+                raise error from exc
             return response
 
 

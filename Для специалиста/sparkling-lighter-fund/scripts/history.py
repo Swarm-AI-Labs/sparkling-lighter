@@ -108,8 +108,6 @@ class Ledger:
         if journal.is_symlink():
             raise PermissionError("Invalid pending file")
         self.db = None
-        if journal_only and path.exists() and not journal.exists():
-            raise RuntimeError("Migrate the legacy pending journal before opening a reserve key")
         if not journal_only:
             self.db = sqlite3.connect(path, timeout=5, check_same_thread=False)
             path.chmod(0o600)
@@ -136,12 +134,21 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS executed(slot INTEGER PRIMARY KEY, floor INTEGER NOT NULL);
             """)
             self.journal.executescript("""
+            CREATE TABLE IF NOT EXISTS migrated(version INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS conflicts(hash TEXT PRIMARY KEY, slot INTEGER, nonce INTEGER);
             CREATE TABLE IF NOT EXISTS resolving(hash TEXT PRIMARY KEY, slot INTEGER, nonce INTEGER);
             CREATE TABLE IF NOT EXISTS interrupted(hash TEXT PRIMARY KEY, slot INTEGER, details TEXT, outcome TEXT);
             """)
             if self.db is not None:
                 self._migrate()
+                with self.journal as db:
+                    db.execute("INSERT OR IGNORE INTO migrated VALUES (1)")
                 self._rekey_events()
+            elif (
+                path.exists()
+                and not self.journal.execute("SELECT 1 FROM migrated WHERE version=1").fetchone()
+            ):
+                raise RuntimeError("Migrate legacy pending transactions before opening a reserve key")
             self._markers = {}
             self._writes = asyncio.Lock()
             self._history = asyncio.Lock()
@@ -167,8 +174,11 @@ class Ledger:
     def load_pending(self, slot):
         # The caller already owns the exclusive account+slot file lock.
         with self.journal as db:
+            db.execute("INSERT OR IGNORE INTO pending SELECT * FROM conflicts WHERE slot=?", (slot,))
+            db.execute("DELETE FROM accepted WHERE slot=? AND hash IN (SELECT hash FROM conflicts)", (slot,))
             db.execute("INSERT OR IGNORE INTO pending SELECT * FROM resolving WHERE slot=?", (slot,))
             db.execute("DELETE FROM resolving WHERE slot=?", (slot,))
+        self.conflicts = dict(self.journal.execute("SELECT hash,nonce FROM conflicts WHERE slot=?", (slot,)))
         self._markers = self.pending(slot)
         accepted = dict(self.journal.execute("SELECT hash,nonce FROM accepted WHERE slot=?", (slot,)))
         row = self.journal.execute("SELECT floor FROM executed WHERE slot=?", (slot,)).fetchone()
@@ -305,6 +315,10 @@ class Ledger:
         entries = [(h, slot, n) for h, n in zip(hashes, nonces, strict=True)]
         with self.journal as db:
             db.executemany("INSERT INTO pending VALUES (?,?,?)", entries)
+            db.executemany(
+                "UPDATE interrupted SET outcome=NULL WHERE hash=? AND slot=?",
+                [(h, slot) for h, _, _ in entries],
+            )
             db.executemany("DELETE FROM accepted WHERE hash=? AND slot=? AND nonce=?", entries)
         self._markers = {**self._markers, **{h: n for h, _, n in entries}}
 
@@ -337,6 +351,12 @@ class Ledger:
             db.executemany("DELETE FROM accepted WHERE slot=? AND hash=?", [(slot, h) for h in failed])
             self._record_floor(db, slot, floor)
 
+    def flag_conflicts(self, slot, conflicts):
+        with self.journal as db:
+            db.executemany(
+                "INSERT OR IGNORE INTO conflicts VALUES (?,?,?)", [(h, slot, n) for h, n in conflicts.items()]
+            )
+
     def stage_resolution(self, slot, pending):
         # A crash while awaiting the worker must still leave a recoverable hash.
         with self.journal as db:
@@ -348,7 +368,13 @@ class Ledger:
         with self.journal as db:
             for h, outcome in results.items():
                 db.execute("UPDATE interrupted SET outcome=? WHERE slot=? AND hash=?", (outcome, slot, h))
-                db.execute("DELETE FROM resolving WHERE slot=? AND hash=?", (slot, h))
+
+    def commit_resolution(self, slot, hashes):
+        # The event loop has compared receipts after the worker returned.
+        with self.journal as db:
+            pairs = [(slot, h) for h in hashes]
+            db.executemany("DELETE FROM resolving WHERE slot=? AND hash=?", pairs)
+            db.executemany("DELETE FROM conflicts WHERE slot=? AND hash=?", pairs)
 
     def remember(self, slot, details):
         with self.journal as db:
