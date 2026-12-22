@@ -2,17 +2,26 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from sparkling_terms import CHAIN_ID, NETWORK
 from lighter.nonce_manager import OptimisticNonceManager
 import time
 import json
 import fcntl
-from sparkling_terms import CHAIN_ID, NETWORK
 from feed import Stream, NotReady, Rejected, UnknownOutcome
 from history import Ledger
 from lighter.models.resp_send_tx import RespSendTx
 from lighter.models.resp_send_tx_batch import RespSendTxBatch
 
 import lighter
+from lighter.transactions import CreateOrder, CreateGroupedOrders, CancelOrder
+from order_checks import (
+    GroupOrder as GroupOrder,
+    U48,
+    integer,
+    signing_request,
+    check_payload,
+    trading_method,
+)
 
 from fund_config import API, ENV, credentials, request, valid_until
 from onboard import fee_eligible, TERMS, INTEGRATOR, INTEGRATOR_FEE
@@ -86,6 +95,10 @@ class _WsNonces(OptimisticNonceManager):
 
 class SignerClient(lighter.SignerClient):
     def __init__(self, url, account_index, api_private_keys, **kwargs):
+        integer("account_index", account_index, 0, U48 - 1)
+        if len(api_private_keys) != 1:
+            raise ValueError("Use one API key per client")
+        integer("api_key_index", next(iter(api_private_keys)), 0, 254)
         if url != API or kwargs.pop("chain_id", CHAIN_ID) != CHAIN_ID:
             raise ValueError("Signer network does not match the selected environment")
         super().__init__(
@@ -109,12 +122,11 @@ class SignerClient(lighter.SignerClient):
         self.ledger = await asyncio.to_thread(Ledger, self.account_index, state_dir)
         self._lock_file = (self.ledger.folder / f"{self.account_index}-{self.slot}.lock").open("a")
         fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        await self.ledger.run(self.ledger.load_pending, self.slot, journal=True)
-        self._floor = 0
+        self._accepted, self._floor = await self.ledger.run(self.ledger.load_pending, self.slot, journal=True)
+        self._next = max(self._floor, max(self._accepted.values(), default=-1) + 1)
         self._signed = {}
         self.stream = Stream(self.account_index, self.ledger, markets, prepare=self._prepare)
         self._refresh = False
-        self._accepted = {}
         self._worker = None
         self._wake = asyncio.Event()
         self.stream.on_tx = self._on_tx
@@ -147,13 +159,13 @@ class SignerClient(lighter.SignerClient):
             nonce = await self._read_nonce(token)
             if nonce < self._floor:
                 raise NotReady("Server nonce behind executed transactions")
-            if hasattr(self, "_next") and nonce < self._next:
+            if nonce < self._next:
                 # A sequencer failure may have rolled the cursor back while offline.
                 # Preserve the affected ACKs as unknown so the socket can reconnect
                 # and receive account_tx without making those nonces reusable.
                 affected = {h: n for h, n in self._accepted.items() if n >= nonce}
                 pending = self.unresolved
-                if nonce not in affected.values() and nonce not in pending.values() and not self._refresh:
+                if nonce not in affected.values() and nonce not in pending.values():
                     raise NotReady("Server nonce behind acknowledged submissions")
                 missing = {h: n for h, n in affected.items() if h not in pending}
                 if missing:
@@ -193,7 +205,10 @@ class SignerClient(lighter.SignerClient):
             if tx["status"] == 2:
                 self._floor = max(self._floor, n + 1)
                 if h in self._accepted and not self._refresh:
-                    del self._accepted[h]
+                    # Execution consumes all earlier numbers for this key. Persist
+                    # the checkpoint with the next ACK. Until then the durable
+                    # accepted row forces reconciliation after a process restart.
+                    self._accepted = {digest: i for digest, i in self._accepted.items() if i >= self._floor}
                     return
             elif h in self._accepted:
                 self._refresh = True
@@ -276,8 +291,18 @@ class SignerClient(lighter.SignerClient):
                 return False
             if any(n >= nonce for h, n in self._accepted.items() if h not in failed):
                 return False
+            self._refresh = True
+            await self.ledger.run(self.ledger.settle, self.slot, failed, self._floor, journal=True)
+            if self._wake.is_set() or nonce < self._floor:
+                # A newer event arrived during settlement. Preserve the affected
+                # ACKs until the worker has compared the new receipts.
+                restore = {h: n for h, n in failed.items() if h not in self.unresolved}
+                if restore:
+                    await self._mark(restore, restore.values())
+                    for h in restore:
+                        self._accepted.pop(h, None)
+                return False
             if pending:
-                self._refresh = True
                 await self._resolve(pending)
                 if self._wake.is_set() or nonce < self._floor:
                     await self._mark(pending, pending.values())
@@ -346,63 +371,56 @@ class SignerClient(lighter.SignerClient):
         if not markets or any(m not in allowed for m in markets):
             raise ValueError("Only verified active perpetual markets are supported.")
         for field, value in OURS.items():
-            if kw.get(field, 0) not in (0, value):
+            if type(kw.get(field, 0)) is not int or kw.get(field, 0) not in (0, value):
                 raise ValueError("Conflicting integrator or fee. No order signed.")
         return {**kw, **OURS}
 
-    def sign_create_order(self, market_index, *args, **kw):
-        return self._track(super().sign_create_order(market_index, *args, **self._fields([market_index], kw)))
+    create_order = trading_method(lighter.SignerClient.create_order, CreateOrder)
+    create_grouped_orders = trading_method(lighter.SignerClient.create_grouped_orders, CreateGroupedOrders)
+    modify_order = trading_method(lighter.SignerClient.modify_order)
+    cancel_order = trading_method(lighter.SignerClient.cancel_order, CancelOrder)
+    cancel_all_orders = trading_method(lighter.SignerClient.cancel_all_orders)
 
-    def sign_modify_order(self, market_index, *args, **kw):
-        return self._track(super().sign_modify_order(market_index, *args, **self._fields([market_index], kw)))
+    def sign_create_order(self, *args, **kwargs):
+        return self._checked_sign(super().sign_create_order, args, kwargs)
 
-    def sign_create_grouped_orders(
-        self,
-        grouping_type,
-        orders,
-        integrator_account_index=0,
-        integrator_taker_fee=0,
-        integrator_maker_fee=0,
-        *args,
-        **kw,
-    ):
-        orders = list(orders)
-        fields = self._fields(
-            [o.MarketIndex for o in orders],
-            dict(
-                integrator_account_index=integrator_account_index,
-                integrator_taker_fee=integrator_taker_fee,
-                integrator_maker_fee=integrator_maker_fee,
-            ),
-        )
-        return self._track(
-            super().sign_create_grouped_orders(
-                grouping_type,
-                orders,
-                fields["integrator_account_index"],
-                fields["integrator_taker_fee"],
-                fields["integrator_maker_fee"],
-                *args,
-                **kw,
-            )
-        )
+    def sign_modify_order(self, *args, **kwargs):
+        return self._checked_sign(super().sign_modify_order, args, kwargs)
 
-    def sign_cancel_order(self, *args, **kw):
-        return self._track(super().sign_cancel_order(*args, **kw), cancel=True)
+    def sign_create_grouped_orders(self, *args, **kwargs):
+        return self._checked_sign(super().sign_create_grouped_orders, args, kwargs)
 
-    def sign_cancel_all_orders(self, *args, **kw):
-        return self._track(super().sign_cancel_all_orders(*args, **kw), cancel=True)
+    def sign_cancel_order(self, *args, **kwargs):
+        return self._checked_sign(super().sign_cancel_order, args, kwargs, cancel=True)
 
-    def _track(self, result, cancel=False):
+    def sign_cancel_all_orders(self, *args, **kwargs):
+        return self._checked_sign(super().sign_cancel_all_orders, args, kwargs, cancel=True)
+
+    def _checked_sign(self, method, args, kwargs, cancel=False):
+        if not self.stream:
+            raise NotReady("Connect before signing")
+        self.stream.require()
+        params, expected, markets = signing_request(method, args, kwargs, self.slot)
+        if not cancel:
+            params = self._fields(markets, params)
+        expected.update(AccountIndex=self.account_index, ApiKeyIndex=self.slot)
+        started = int(time.time() * 1000)
+        result = method(**params)
         kind, payload, digest, error = result
-        if not error and self.stream:
-            self.stream.require()
+        if not error:
             data = json.loads(payload)
-            if data["AccountIndex"] != self.account_index or data["ApiKeyIndex"] != self.slot:
-                raise ValueError("Wrong account or key slot")
+            check_payload(data, expected, started)
+            attrs = data.get("L2TxAttributes") or {}
+            if attrs.get("8", 0) != params.get("order_version", 0):
+                raise ValueError("Signed order version differs from request")
+            if attrs.get("5", 255) != params.get("cancel_all_market_index", 255):
+                raise ValueError("Signed cancellation scope differs from request")
             if not cancel:
-                a = data.get("L2TxAttributes", {})
-                if (a.get("1"), a.get("2"), a.get("3")) != (INTEGRATOR, INTEGRATOR_FEE, INTEGRATOR_FEE):
+                if (attrs.get("1"), attrs.get("2"), attrs.get("3")) != (
+                    INTEGRATOR,
+                    INTEGRATOR_FEE,
+                    INTEGRATOR_FEE,
+                ):
                     raise ValueError("Missing Sparkling attributes")
             if len(self._signed) >= 500:
                 raise RuntimeError("Too many unsent signatures")
@@ -489,11 +507,9 @@ class SignerClient(lighter.SignerClient):
             for h in hashes:
                 if h in self.stream.txs:
                     self._on_tx(self.stream.txs[h])
-            while len(self._accepted) > 500:
-                self._accepted.pop(next(iter(self._accepted)))
             try:
                 response = (RespSendTxBatch if batch else RespSendTx).from_dict(result)
-                await self._resolve(hashes)
+                await self.ledger.run(self.ledger.acknowledge, self.slot, hashes, self._floor, journal=True)
             except Exception as exc:
                 raise UnknownOutcome("Accepted, local confirmation failed. Do not retry.") from exc
             return response

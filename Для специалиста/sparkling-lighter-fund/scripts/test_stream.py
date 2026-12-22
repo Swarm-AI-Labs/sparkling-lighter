@@ -1,6 +1,7 @@
 """Offline regression suite. No live credentials, sockets, HTTP submissions or orders."""
 
 import asyncio
+from functools import wraps
 import sqlite3
 from websockets.exceptions import ConnectionClosedError
 import json
@@ -14,7 +15,7 @@ from unittest.mock import patch
 import lighter
 from feed import LIVE_GROUPS, Rejected, Book, NotReady, UnknownOutcome
 from history import Ledger, recover
-from sparkling_lighter import API, SignerClient
+from sparkling_lighter import API, SignerClient, GroupOrder
 
 ACCOUNT, SLOT = 12345, 100
 
@@ -140,6 +141,234 @@ class Trading(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.c.start([0], self.root.name), 3)
         self.http.reset_mock()
         self.history.reset_mock()
+
+    def order_params(self, **params):
+        return dict(
+            dict(
+                market_index=0,
+                client_order_index=123,
+                base_amount=100,
+                price=300000,
+                is_ask=False,
+                order_type=0,
+                time_in_force=1,
+            ),
+            **params,
+        )
+
+    async def test_order_input_never_wraps(self):
+        for field, values in {
+            "price": (2**32 + 300000, 2**32, -1, 0, 1.1, True, "300000"),
+            "trigger_price": (-1, 2**32, 0.5),
+            "base_amount": (-1, 0, 2**48, 2**64 + 1, False),
+            "is_ask": (-1, 2, 0.5, "1"),
+            "reduce_only": (2, 1.0),
+            "order_type": (256, -1),
+            "time_in_force": (2**32, 3),
+            "market_index": (True, 2**64, 255),
+            "client_order_index": (-1, 2**48),
+            "order_expiry": (-2, 2**63),
+            "skip_nonce": (1, 256),
+            "self_trade_behavior_mode": (256,),
+            "api_key_index": (256 + SLOT, 255.0),
+            "nonce": (-1.0, True),
+        }.items():
+            for value in values:
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    await self.c.create_order(**self.order_params(**{field: value}))
+        self.assertFalse(self.c.unresolved)
+        self.assertFalse(self.c._signed)
+        self.assertFalse(self.ws.commands)
+        await self.c.cancel_order(0, 55)
+        self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_unsigned_price_bounds_preserved(self):
+        for price in (1, 2**31, 2**32 - 1):
+            _, r, err = await self.c.create_order(**self.order_params(price=price))
+            self.assertIsNone(err)
+            self.assertIsNotNone(r)
+            self.assertEqual(self.ws.commands[-1]["data"]["tx_info"]["Price"], price)
+
+    async def test_modify_and_cancel_reject_overflow(self):
+        for args in [(0, 1, 1, 2**32 + 42), (0, 1, 1, -1), (0, 1, 1, 42, 2**32 + 1), (0, 2**60, 100, 42)]:
+            with self.assertRaises(ValueError):
+                await self.c.modify_order(*args)
+        with self.assertRaises(ValueError):
+            await self.c.cancel_order(0, 2**64 + 5)
+        with self.assertRaises(ValueError):
+            await self.c.cancel_all_orders(0, 0, 2**64 + 255)
+        with self.assertRaises(ValueError):
+            self.c.sign_cancel_order(0, 1, nonce=2**64 + 7, api_key_index=SLOT)
+        self.assertFalse(self.ws.commands)
+        await self.c.cancel_order(0, 1)
+        self.assertEqual(self.ws.commands[-1]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_signed_fields_checked_before_send(self):
+        method = lighter.SignerClient.sign_create_order
+
+        @wraps(method)
+        def changed(client, *args, **kwargs):
+            kind, payload, digest, error = method(client, *args, **kwargs)
+            data = json.loads(payload)
+            data["Price"] += 1
+            return kind, json.dumps(data), digest, error
+
+        with (
+            patch.object(lighter.SignerClient, "sign_create_order", changed),
+            self.assertRaisesRegex(ValueError, "Price"),
+        ):
+            await self.c.create_order(**self.order_params())
+        self.assertFalse(self.ws.commands)
+        self.assertFalse(self.c._signed)
+        await self.c.cancel_order(0, 55)
+        self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_group_before_native_conversion(self):
+        from lighter.signer_client import CreateOrderTxReq
+        from dataclasses import replace
+
+        group = [
+            GroupOrder(0, 10 + i, 100, 300000, True, kind, 0, True, 300000, -1)
+            for i, kind in enumerate((2, 4))
+        ]
+        for bad in [
+            replace(group[0], price=2**32 + 300000),
+            replace(group[0], is_ask=257),
+            CreateOrderTxReq(Price=2**32 + 300000),
+        ]:
+            with self.assertRaises(ValueError):
+                await self.c.create_grouped_orders(2, [bad, group[1]])
+        self.assertFalse(self.ws.commands)
+        _, resp, err = await self.c.create_grouped_orders(2, group)
+        self.assertIsNone(err)
+        self.assertIsNotNone(resp)
+        tx = self.ws.commands[0]["data"]["tx_info"]
+        self.assertEqual(tx["Nonce"], 7)
+        self.assertEqual([o["Price"] for o in tx["Orders"]], [300000, 300000])
+
+    async def test_command_debug_omits_signatures(self):
+        with patch("logging.debug") as log:
+            await self.c.create_order(**self.order_params())
+            await self.c.modify_order(0, 123, 100, 300000)
+            await self.c.cancel_order(0, 123)
+            await self.c.cancel_all_orders(0, 0)
+        for msg in self.ws.commands:
+            sig = msg["data"]["tx_info"]["Sig"]
+            self.assertTrue(bool(sig) and all(sig not in str(c) for c in log.call_args_list))
+
+    async def test_stp_error_does_not_consume_nonce(self):
+        for name in ("self_trade_behavior_mode", "self_trade_equality_mode"):
+            _, resp, error = await self.c.create_order(**self.order_params(**{name: 1}))
+            self.assertIsNone(resp)
+            self.assertTrue(error)
+        self.assertFalse(self.ws.commands)
+        await self.c.cancel_order(0, 1)
+        self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_independent_emergency_slot(self):
+        # Both sockets share an account, database and state directory.
+        alt = Socket()
+        key, _, err = lighter.create_api_key()
+        self.assertIsNone(err)
+        backup = alt.client = SignerClient(url=API, account_index=ACCOUNT, api_private_keys={SLOT + 1: key})
+        self.addAsyncCleanup(backup.close)
+        with patch("feed.connect", return_value=alt):
+            await backup.start([0], self.root.name)
+        self.ws.mode = "mismatch"
+        with self.assertRaises(UnknownOutcome):
+            await self.c.cancel_order(0, 9)
+        pending = self.c.unresolved
+        self.assertTrue(pending)
+        with self.assertRaises(UnknownOutcome):
+            await self.c.cancel_order(0, 10)
+        await backup.cancel_order(0, 10)
+        await self.c.stream.close()
+        await backup.cancel_order(0, 11)
+        self.assertEqual(self.c.unresolved, pending)
+        self.assertFalse(backup.unresolved)
+        self.assertEqual(
+            [(m["data"]["tx_info"]["ApiKeyIndex"], m["data"]["tx_info"]["Nonce"]) for m in alt.commands],
+            [(SLOT + 1, 7), (SLOT + 1, 8)],
+        )
+
+    async def test_restart_after_ack_does_not_reuse_unverified_nonce(self):
+        _, resp, _ = await self.c.create_order(**self.order_params())
+        original = self.c
+        await original.close()
+        ws = Socket()
+        client = ws.client = SignerClient(
+            url=API, account_index=ACCOUNT, api_private_keys=original.api_key_dict.copy()
+        )
+        self.addAsyncCleanup(client.close)
+        with patch("feed.connect", return_value=ws):
+            await client.start([0], self.root.name)
+        self.assertEqual(client.unresolved, {resp.tx_hash: 7})
+        with self.assertRaises(UnknownOutcome):
+            await client.cancel_order(0, 22)
+        self.assertFalse(ws.commands)
+        client.stream.apply(
+            dict(
+                type="update/account_tx",
+                channel=f"account_tx:{ACCOUNT}",
+                txs=[dict(hash=resp.tx_hash, nonce=7, status=0)],
+            )
+        )
+        await client._worker
+        await client.cancel_order(0, 22)
+        self.assertEqual([x["data"]["tx_info"]["Nonce"] for x in ws.commands], [7])
+
+    async def test_after_ack_commit_error_remains_uncertain(self):
+        with (
+            patch.object(self.c.ledger, "acknowledge", side_effect=sqlite3.OperationalError("locked")),
+            self.assertRaises(UnknownOutcome),
+        ):
+            await self.c.cancel_order(0, 2)
+        self.assertEqual(list(self.c.unresolved.values()), [7])
+        self.assertEqual(self.c.unresolved, self.c.ledger.pending(SLOT))
+        self.assertEqual(len(self.ws.commands), 1)
+
+    async def test_ack_failed_consumed_and_reconnect(self):
+        _, resp, _ = await self.c.create_order(**self.order_params())
+
+        def consumed(path, **kw):
+            return dict(code=200, nonce=8) if path.endswith("nextNonce") else fake(path, **kw)
+
+        self.http.side_effect = consumed
+        self.emit_tx(resp.tx_hash, 0, nonce=7)
+        await self.c._worker
+        await self.c._prepare()
+        await self.c.cancel_order(0, 12)
+        self.assertEqual([m["data"]["tx_info"]["Nonce"] for m in self.ws.commands], [7, 8])
+
+    async def test_synthetic_history_snapshot_identity(self):
+        if not LIVE_GROUPS:
+            self.assertIsNone(self.c.stream.snapshot()["aggregatedTrades"])
+            return
+        rows = [
+            dict(
+                account_index=ACCOUNT,
+                market_id=m,
+                order_id="0",
+                type="market-settlement",
+                role="taker",
+                first_trade_id=str(i),
+                last_trade_id=str(i),
+                last_timestamp=1793808698879 + i,
+                fill_count=1,
+            )
+            for m, i in ((0, 11), (1, 11), (1, 12))
+        ]
+        for _ in range(2):
+            self.c.stream.apply(
+                dict(
+                    type="update/account_aggregated_trades",
+                    channel=f"account_aggregated_trades:{ACCOUNT}",
+                    trades=rows,
+                )
+            )
+            await asyncio.wait_for(self.c.stream._history_queue.join(), 1)
+        self.assertEqual(len(self.c.stream.snapshot()["aggregatedTrades"]), 3)
+        self.assertEqual(len(self.c.ledger.recent(True)), 3)
 
     async def test_outer_refusal_with_nested_message(self):
         async def reject(frame):

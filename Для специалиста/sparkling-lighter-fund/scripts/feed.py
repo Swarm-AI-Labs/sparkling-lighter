@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import json
+import logging
 import random
 import time
 import uuid
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-from history import recover, trade_id
+from history import recover, trade_id, group_key, AggregateConflict
 
 from sparkling_terms import WS_URL as URL, NETWORK
 
@@ -229,6 +230,7 @@ class Stream:
                 token = await self.prepare() if self.prepare else None
                 async with connect(
                     URL,
+                    logger=logging.Logger("sparkling.websocket", level=logging.WARNING),
                     open_timeout=10,
                     close_timeout=2,
                     ping_interval=20,
@@ -244,7 +246,7 @@ class Stream:
                         self.ws = None
             except Exception as exc:
                 self.last_error = type(exc).__name__
-                if isinstance(exc, NotReady) or "recovery budget" in str(exc):
+                if isinstance(exc, (NotReady, AggregateConflict)) or "recovery budget" in str(exc):
                     self.last_error = str(exc)
                 if time.monotonic() - started > 60:
                     delay = 1
@@ -268,9 +270,7 @@ class Stream:
                 result.append(previous)
                 continue
             if grouped:
-
-                def identity(row):
-                    return (str(row["order_id"]), row["type"], row["role"])
+                identity = group_key
 
                 def order(row):
                     return (int(row["last_timestamp"]), int(row["last_trade_id"]))

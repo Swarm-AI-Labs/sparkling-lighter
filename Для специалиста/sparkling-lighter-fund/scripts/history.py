@@ -1,10 +1,12 @@
 """One private SQLite ledger per Core account. No credentials or signed payloads."""
 
 import asyncio
+from decimal import Decimal, InvalidOperation
 import itertools
 import json
 import os
 import sqlite3
+import warnings
 import time
 from pathlib import Path
 
@@ -22,6 +24,63 @@ def state_root(base=None):
 
 def trade_id(row):
     return int(row.get("trade_id_str") or row["trade_id"])
+
+
+class AggregateConflict(ValueError):
+    """Stop recovery and reconcile the affected rows against the venue."""
+
+
+def identifier(value):
+    if type(value) not in (int, str) or not str(value).isascii() or not str(value).isdecimal():
+        raise AggregateConflict("Invalid aggregate identifier")
+    return str(int(value))
+
+
+def group_key(row):
+    order = identifier(row.get("order_id"))
+    if order == "0":
+        # Synthetic settlements have no order. The first trade anchors the event
+        # while last_trade_id is a revision number, not part of its identity.
+        market = identifier(row.get("market_id"))
+        event = identifier(row.get("first_trade_id"))
+        if event == "0" or int(event) > int(identifier(row.get("last_trade_id"))):
+            raise AggregateConflict("Ambiguous synthetic event")
+        order = f"event/{market}/{event}"
+    return order, row["type"], row["role"]
+
+
+def check_revision(old, new):
+    for name in ("market_id", "first_trade_id"):
+        if name in old and name in new and identifier(old[name]) != identifier(new[name]):
+            raise AggregateConflict(f"Conflicting aggregate {name}")
+    if int(old["last_trade_id"]) != int(new["last_trade_id"]):
+        return
+    for name in (
+        "fill_count",
+        "size",
+        "usd_amount",
+        "closed_size",
+        "closed_usd_amount",
+        "pnl",
+        "average_price",
+        "fee",
+        "integrator_fee",
+        "fee_asset_id",
+        "allocated_margin_usdc_before",
+        "allocated_margin_usdc_after",
+        "position_size_before",
+        "entry_quote_before",
+    ):
+        left, right = old.get(name), new.get(name)
+        if left is None and right is None:
+            continue
+        try:
+            a, b = Decimal(str(left)), Decimal(str(right))
+            if a.is_finite() and b.is_finite() and a == b:
+                continue
+        except InvalidOperation:
+            pass
+        raise AggregateConflict(f"Conflicting aggregate {name}. Reconcile history before continuing.")
 
 
 class Ledger:
@@ -57,6 +116,11 @@ class Ledger:
             self.journal.execute(
                 "CREATE TABLE IF NOT EXISTS pending(hash TEXT PRIMARY KEY, slot INTEGER, nonce INTEGER)"
             )
+            self.journal.executescript("""
+            CREATE TABLE IF NOT EXISTS accepted(hash TEXT PRIMARY KEY, slot INTEGER, nonce INTEGER, UNIQUE(slot,nonce));
+            CREATE TABLE IF NOT EXISTS executed(slot INTEGER PRIMARY KEY, floor INTEGER NOT NULL);
+            """)
+            self._rekey_events()
             self._migrate()
             self._markers = {}
             self._writes = asyncio.Lock()
@@ -83,9 +147,34 @@ class Ledger:
     def load_pending(self, slot):
         # The caller already owns the exclusive account+slot file lock.
         self._markers = self.pending(slot)
+        accepted = dict(self.journal.execute("SELECT hash,nonce FROM accepted WHERE slot=?", (slot,)))
+        row = self.journal.execute("SELECT floor FROM executed WHERE slot=?", (slot,)).fetchone()
+        return accepted, row[0] if row else 0
 
     def outstanding(self):
         return self._markers.copy()
+
+    def _rekey_events(self):
+        # Only rows retained by old versions can be migrated. Older overwritten
+        # settlements require a new export from the venue.
+        if not self.db.execute("SELECT 1 FROM grouped WHERE id='0'").fetchone():
+            return
+        with self.db as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("SELECT rowid,row FROM grouped WHERE id='0'").fetchall()
+            for rowid, raw in rows:
+                row = json.loads(raw)
+                key = group_key(row)
+                if not key[0].startswith("event/"):
+                    raise AggregateConflict("Invalid legacy aggregate")
+                db.execute("UPDATE grouped SET id=? WHERE rowid=?", (key[0], rowid))
+
+        if rows:
+            warnings.warn(
+                "Legacy synthetic aggregates migrated. Reconcile older settlements against a fresh export before reporting.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     def _migrate(self):
         # Serialize upgrades. Commit the new copy before dropping legacy rows.
@@ -130,15 +219,15 @@ class Ledger:
             for r in groups:
                 if int(r["account_index"]) != self.account:
                     raise ValueError("Unexpected aggregate account")
-                key = (str(r["order_id"]), r["type"], r["role"])
-                last = int(r["last_trade_id"])
+                key = group_key(r)
+                last = int(identifier(r["last_trade_id"]))
                 prev = db.execute(
                     "SELECT last,row FROM grouped WHERE id=? AND kind=? AND role=?", key
                 ).fetchone()
-                if prev and int(prev[0]) >= last:
-                    if int(prev[0]) == last and json.loads(prev[1])["fill_count"] != r["fill_count"]:
-                        raise ValueError("Conflicting aggregate")
-                    continue
+                if prev:
+                    check_revision(json.loads(prev[1]), r)
+                    if int(prev[0]) >= last:
+                        continue
                 db.execute(
                     "INSERT OR REPLACE INTO grouped VALUES (?,?,?,?,?,?)",
                     (*key, str(last), int(r["last_timestamp"]), json.dumps(r)),
@@ -168,7 +257,37 @@ class Ledger:
         entries = [(h, slot, n) for h, n in zip(hashes, nonces, strict=True)]
         with self.journal as db:
             db.executemany("INSERT INTO pending VALUES (?,?,?)", entries)
+            db.executemany("DELETE FROM accepted WHERE hash=? AND slot=? AND nonce=?", entries)
         self._markers = {**self._markers, **{h: n for h, _, n in entries}}
+
+    @staticmethod
+    def _record_floor(db, slot, floor):
+        if floor:
+            db.execute(
+                "INSERT INTO executed VALUES (?,?) ON CONFLICT(slot) DO UPDATE SET floor=max(floor,excluded.floor)",
+                (slot, floor),
+            )
+            db.execute("DELETE FROM accepted WHERE slot=? AND nonce<?", (slot, floor))
+
+    def acknowledge(self, slot, hashes, floor):
+        """Atomically transition from uncertain delivery to accepted, awaiting execution."""
+        with self.journal as db:
+            for h in hashes:
+                if (
+                    db.execute(
+                        "INSERT INTO accepted SELECT * FROM pending WHERE hash=? AND slot=?", (h, slot)
+                    ).rowcount
+                    != 1
+                ):
+                    raise RuntimeError("Missing pending transaction")
+            db.executemany("DELETE FROM pending WHERE hash=?", [(h,) for h in hashes])
+            self._record_floor(db, slot, floor)
+        self._markers = {h: n for h, n in self._markers.items() if h not in hashes}
+
+    def settle(self, slot, failed, floor):
+        with self.journal as db:
+            db.executemany("DELETE FROM accepted WHERE slot=? AND hash=?", [(slot, h) for h in failed])
+            self._record_floor(db, slot, floor)
 
     def resolve(self, hashes):
         hashes = set(hashes)

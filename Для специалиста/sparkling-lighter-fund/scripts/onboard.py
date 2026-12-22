@@ -2,6 +2,7 @@
 
 import asyncio
 import getpass
+import logging
 import os
 import re
 import sys
@@ -246,6 +247,7 @@ async def main(args=None):
 
 
 if __name__ == "__main__":
+    logging.disable(logging.DEBUG)  # SDK may log signed onboarding payloads.
     try:
         asyncio.run(main())
     except Exception as exc:
