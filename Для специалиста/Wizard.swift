@@ -13,6 +13,11 @@ func verify(_ path:String?, _ network:String) -> String {
     proc.standardOutput=output
     proc.standardError=FileHandle.nullDevice
     proc.environment=["SPARKLING_NETWORK":network,"HOME":NSHomeDirectory(),"PATH":"/usr/bin:/bin","LANG":"en_US.UTF-8","TMPDIR":NSTemporaryDirectory()]
+    for key in ["SPARKLING_CONFIG", "SPARKLING_STATE_DIR"] {
+        if let value = ProcessInfo.processInfo.environment[key] {
+            proc.environment?[key] = value
+        }
+    }
     do {
         let payload = try JSONSerialization.data(withJSONObject: path.map{["path":$0]} ?? ["mode":"public"])
         try proc.run()

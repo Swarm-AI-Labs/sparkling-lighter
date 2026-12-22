@@ -10,11 +10,11 @@ from pathlib import Path
 from sparkling_terms import API, NETWORK
 
 UA = {"user-agent": "sparkling-lighter-fund/1.6"}
-ENV = (
-    Path(os.environ.get("SPARKLING_FUND_ENV") or f"~/.config/sparkling-lighter-fund/{NETWORK}.env")
-    .expanduser()
-    .absolute()
-)
+ENV = Path(
+    os.environ.get("SPARKLING_FUND_ENV") or f"~/.config/sparkling-lighter-fund/{NETWORK}.env"
+).expanduser()
+if not ENV.is_absolute():
+    raise ValueError("SPARKLING_FUND_ENV must be an absolute path")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -33,8 +33,10 @@ def request(path, auth=None, form=None, **params):
         return json.load(result)
 
 
-def credentials(path=ENV):
+def credential_fields(path):
     path = Path(path).expanduser()
+    if not path.is_absolute():
+        raise ValueError("Use an absolute credentials path")
     if path.is_symlink():
         raise ValueError("Use a regular credentials file")
     if not path.exists():
@@ -42,11 +44,30 @@ def credentials(path=ENV):
     info = path.stat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise PermissionError("Use a private credentials file owned by you with mode 600")
+    kv = {}
     with path.open() as f:
-        kv = dict(line.strip().split("=", 1) for line in f if "=" in line and not line.startswith("#"))
+        for line in f:
+            line = line.strip()
+            if "=" not in line or line.startswith("#"):
+                continue
+            name, value = line.split("=", 1)
+            if name in kv:
+                raise ValueError("Duplicate credentials field")
+            kv[name] = value
     if kv.get("LIGHTER_NETWORK") != NETWORK:
         raise ValueError(f"Credentials must include LIGHTER_NETWORK={NETWORK}")
-    return int(kv["LIGHTER_ACCOUNT_INDEX"]), int(kv["LIGHTER_API_KEY_INDEX"]), kv["LIGHTER_API_PRIVATE_KEY"]
+    return kv
+
+
+def credentials(path=ENV):
+    kv = credential_fields(path)
+    if kv is None:
+        return None
+    return (
+        int(kv["LIGHTER_ACCOUNT_INDEX"]),
+        int(kv["LIGHTER_API_KEY_INDEX"]),
+        kv["LIGHTER_API_PRIVATE_KEY"],
+    )
 
 
 def valid_until(account, now_ms, terms):

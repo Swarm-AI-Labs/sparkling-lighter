@@ -1,6 +1,8 @@
 """Interactive Lighter Core onboarding for one fund account. Run via setup.sh."""
 
 import asyncio
+from contextlib import contextmanager, closing
+import fcntl
 import getpass
 import logging
 import os
@@ -10,7 +12,8 @@ import time
 import urllib.error
 import warnings
 
-from fund_config import API, ENV, credentials, request, valid_until
+from fund_config import API, ENV, credential_fields, credentials, request, valid_until
+from history import Ledger
 from sparkling_terms import load, NETWORK, CHAIN_ID, PERPS_FEE_TICKS
 
 TERMS = load()
@@ -50,18 +53,54 @@ def approval(account, now_ms):
     return kw
 
 
-def free_slot(keys):
-    """The first key slot of ours that the `apikeys` answer shows empty."""
-    if keys.get("code") == 21109:  # the account has no key at all
-        used = set()
-    elif keys.get("code") == 200 and isinstance(keys.get("api_keys"), list):
-        used = {k["api_key_index"] for k in keys["api_keys"] if k.get("public_key", "").strip("0x")}
-    else:
+def used_slots(keys, account_index=None):
+    if not isinstance(keys, dict):
         sys.exit("Key slot list unavailable.")
+    if keys.get("code") == 21109 and not keys.get("api_keys"):
+        return set()
+    if keys.get("code") != 200 or not isinstance(keys.get("api_keys"), list):
+        sys.exit("Key slot list unavailable.")
+    seen, used = set(), set()
+    for row in keys["api_keys"]:
+        if not isinstance(row, dict):
+            sys.exit("Invalid key record.")
+        slot, public = row.get("api_key_index"), row.get("public_key")
+        if (
+            type(slot) is not int
+            or not 0 <= slot <= 254
+            or slot in seen
+            or (account_index is not None and row.get("account_index") != account_index)
+            or not isinstance(public, str)
+            or not re.fullmatch(r"(?:0[xX])?(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{66}|[a-fA-F0-9]{80})", public)
+        ):
+            sys.exit("Incomplete or conflicting key records. Registration stopped.")
+        seen.add(slot)
+        if int(public, 16) or row.get("transaction_time"):
+            used.add(slot)
+    return used
+
+
+def free_slot(keys, account_index=None):
+    used = used_slots(keys, account_index)
     slot = next((s for s in SLOTS if s not in used), None)
     if slot is None:
         sys.exit("No free trading key slot.")
     return slot
+
+
+@contextmanager
+def exclusive_slot(index, slot):
+    """Use the same account/slot lock and pending journal as the trading client."""
+    with closing(Ledger(index, None)) as ledger:
+        with (ledger.folder / f"{index}-{slot}.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                sys.exit("Trading key in use. Stop the bot before setup.")
+            accepted, floor = ledger.load_pending(slot)
+            if ledger.outstanding():
+                sys.exit("Unresolved trades. Reconcile this key before setup.")
+            yield ledger, accepted, floor
 
 
 def authed(path, auth, form=None, **params):
@@ -143,16 +182,16 @@ def wallet():
     return secret, index
 
 
-async def register():
-    import lighter
+def available_keys(index):
+    return get("/api/v1/apikeys", account_index=index, api_key_index=255)
 
-    if os.environ.get("SPARKLING_FUND_ENV"):
-        sys.exit("The specified credentials file is missing. No key created.")
-    secret, index = wallet()
-    slot = free_slot(get("/api/v1/apikeys", account_index=index, api_key_index=255))
-    print(f"Register a trading key for Lighter Core account {index}, slot {slot}.")
-    if input("Type the account number to register the key: ").strip() != str(index):
-        sys.exit("Cancelled before registration.")
+
+def confirm_empty_slot(index, slot):
+    if slot not in SLOTS or slot in used_slots(available_keys(index), index):
+        sys.exit("Key slot unavailable. No key replaced.")
+
+
+def save_pair(index, slot, key, public):
     ENV.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if (
         ENV.parent.is_symlink()
@@ -160,22 +199,66 @@ async def register():
         or ENV.parent.stat().st_uid != os.getuid()
     ):
         sys.exit("Use a private configuration directory owned by you with mode 700.")
-    key, public, err = lighter.create_api_key()
-    if err or not key or not public:
-        sys.exit("Could not generate a key.")
-    c = lighter.SignerClient(url=API, chain_id=CHAIN_ID, account_index=index, api_private_keys={slot: key})
-    try:
-        # Keep the new key recoverable if registration succeeds but the response is lost.
-        with os.fdopen(os.open(ENV, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
-            f.write(
-                f"LIGHTER_NETWORK={NETWORK}\nLIGHTER_ACCOUNT_INDEX={index}\nLIGHTER_API_KEY_INDEX={slot}\nLIGHTER_API_PRIVATE_KEY={key}\n"
-            )
-        resp, err = await c.change_api_key(eth_private_key=secret, new_pubkey=public, api_key_index=slot)
-        if err or not resp or resp.code != 200:
-            sys.exit("Key registration not confirmed. Check this slot in Lighter before retrying.")
-        wait("Key registration", lambda: c.check_client() is None)
-    finally:
-        await c.close()
+    # Keep both halves of this generated pair so an interrupted registration
+    # can be resumed without generating another key or replacing another slot.
+    with os.fdopen(os.open(ENV, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(
+            f"LIGHTER_NETWORK={NETWORK}\nLIGHTER_ACCOUNT_INDEX={index}\nLIGHTER_API_KEY_INDEX={slot}\n"
+            f"LIGHTER_API_PRIVATE_KEY={key}\nLIGHTER_API_PUBLIC_KEY={public}\n"
+        )
+        f.flush()
+        os.fsync(f.fileno())
+
+
+async def register(have=None):
+    import lighter
+
+    if os.environ.get("SPARKLING_FUND_ENV"):
+        sys.exit("External credentials missing or unverified. No key created.")
+    if have:
+        index, slot, key = have
+        fields = credential_fields(ENV)
+        if not fields or not fields.get("LIGHTER_API_PUBLIC_KEY") or credentials(ENV) != have:
+            sys.exit("No saved registration pair. Verify the key and slot with Lighter.")
+        public = fields["LIGHTER_API_PUBLIC_KEY"]
+        confirm_empty_slot(index, slot)
+        print(f"Resume registration of the saved key for Lighter Core account {index}, slot {slot}.")
+    else:
+        secret, index = wallet()
+        slot = free_slot(available_keys(index), index)
+        print(f"Register a trading key for Lighter Core account {index}, slot {slot}.")
+    if input("Type the account number to register the key: ").strip() != str(index):
+        sys.exit("Cancelled before registration.")
+    if have:
+        secret, matched = wallet()
+        if matched != index:
+            sys.exit("Wallet mismatch. Registration stopped.")
+    with exclusive_slot(index, slot) as (_, accepted, floor):
+        if accepted or floor:
+            sys.exit("Slot has trading history. Verify it manually before registration.")
+        if not have:
+            key, public, err = lighter.create_api_key()
+            if err or not key or not public:
+                sys.exit("Could not generate a key.")
+        c = lighter.SignerClient(
+            url=API,
+            chain_id=CHAIN_ID,
+            account_index=index,
+            api_private_keys={slot: key},
+        )
+        try:
+            # The slot may have changed while waiting for owner confirmation.
+            confirm_empty_slot(index, slot)
+            if not have:
+                save_pair(index, slot, key, public)
+            elif credentials(ENV) != have or credential_fields(ENV).get("LIGHTER_API_PUBLIC_KEY") != public:
+                sys.exit("Saved credentials changed during setup.")
+            resp, err = await c.change_api_key(eth_private_key=secret, new_pubkey=public, api_key_index=slot)
+            if err or not resp or resp.code != 200:
+                sys.exit("Key registration not confirmed. Check this slot in Lighter before retrying.")
+            wait("Key registration", lambda: c.check_client() is None)
+        finally:
+            await c.close()
     return (index, slot, key), secret
 
 
@@ -201,7 +284,11 @@ async def main(args=None):
     c = lighter.SignerClient(url=API, chain_id=CHAIN_ID, account_index=index, api_private_keys={slot: key})
     try:
         if c.check_client():
-            sys.exit("Trading key verification failed. Check this slot on Lighter.")
+            if readonly or secret:
+                sys.exit("Trading key verification failed. Check this slot on Lighter.")
+            have, secret = await register(have)
+            if c.check_client():
+                sys.exit("Saved trading key still unverified. Check this slot on Lighter.")
         now = int(time.time() * 1000)
         check_tier(c, index, slot)
         state = account(index)
@@ -230,12 +317,38 @@ async def main(args=None):
                     secret, matched = wallet()
                     if matched != index:
                         sys.exit("Wallet mismatch. No approval sent.")
-                _, resp, err = await c.approve_integrator(
-                    eth_private_key=secret, integrator_account_index=INTEGRATOR, **kw
-                )
-                if err or not resp or resp.code != 200:
-                    sys.exit("Approval unconfirmed. Check status before retrying.")
-                wait("Approval", lambda: approval(account(index), int(time.time() * 1000)) is None)
+                with exclusive_slot(index, slot) as (ledger, accepted, floor):
+                    if c.check_client():
+                        sys.exit("Trading key changed during setup.")
+                    actual_slot, nonce = await c.nonce_manager.async_next_nonce(slot)
+                    if (
+                        actual_slot != slot
+                        or type(nonce) is not int
+                        or nonce < floor
+                        or any(n >= nonce for n in accepted.values())
+                    ):
+                        sys.exit("Unreconciled trading nonce. Verify this key before setup.")
+                    kind, payload, digest, err = c.sign_approve_integrator(
+                        eth_private_key=secret,
+                        integrator_account_index=INTEGRATOR,
+                        nonce=nonce,
+                        api_key_index=slot,
+                        **kw,
+                    )
+                    if err or not digest or not payload:
+                        sys.exit("Could not sign approval.")
+                    # Hold the same durable barrier as a trading request if
+                    # the owner closes the terminal or the reply is lost.
+                    ledger.mark([digest], slot, [nonce])
+                    resp = await c.send_tx(tx_type=kind, tx_info=payload)
+                    if not resp or resp.code != 200 or resp.tx_hash != digest:
+                        sys.exit("Approval unconfirmed. Reconcile this key before retrying.")
+                    wait(
+                        "Approval",
+                        lambda: approval(account(index), int(time.time() * 1000)) is None,
+                    )
+                    ledger.settle(slot, {}, nonce + 1)
+                    ledger.resolve([digest])
             secret = None
             if not valid_until(account(index), int(time.time() * 1000), TERMS):
                 sys.exit("Setup incomplete. Recheck status.")

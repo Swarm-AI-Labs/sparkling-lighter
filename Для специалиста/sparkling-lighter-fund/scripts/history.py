@@ -18,8 +18,16 @@ def state_root(base=None):
     root = Path(
         base or os.environ.get("SPARKLING_STATE_DIR", "~/.local/state/sparkling-lighter-fund")
     ).expanduser()
-    # Existing mainnet journals and slot locks must remain visible after upgrade.
-    return root if NETWORK == "mainnet" else root / "testnet"
+    if not root.is_absolute():
+        raise ValueError("Use an absolute SPARKLING_STATE_DIR or state_dir")
+    # Keep the existing mainnet journal visible. A testnet-first install must
+    # not let mkdir(parents=True) create this directory with mode 755.
+    if NETWORK == "mainnet":
+        return root
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if root.is_symlink() or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o022:
+        raise PermissionError("Use a state root owned and writable only by you")
+    return root / "testnet"
 
 
 def trade_id(row):
@@ -107,6 +115,7 @@ class Ledger:
             row TEXT, PRIMARY KEY(id,kind,role));
         CREATE INDEX IF NOT EXISTS group_time ON grouped(ts);
         CREATE TABLE IF NOT EXISTS sync(started INTEGER);
+        CREATE TABLE IF NOT EXISTS group_sync(singleton INTEGER PRIMARY KEY, last TEXT NOT NULL);
         """)
         self.journal = sqlite3.connect(journal, timeout=5, check_same_thread=False)
         journal.chmod(0o600)
@@ -203,13 +212,31 @@ class Ledger:
         latest = self.db.execute(
             "SELECT id,ts FROM fills ORDER BY ts DESC,length(id) DESC,id DESC LIMIT 1"
         ).fetchone()
-        return (int(latest[0]), latest[1]) if latest else (0, row[0] if row else None)
+        fills = (int(latest[0]), latest[1]) if latest else (0, row[0] if row else None)
+        groups = self.db.execute(
+            "SELECT last,(SELECT MAX(ts) FROM grouped) FROM group_sync WHERE singleton=1"
+        ).fetchone()
+        return (*fills, int(groups[0]), groups[1]) if groups else fills
 
-    def apply(self, fills, groups, started=None):
+    def _version(self):
+        # data_version changes on writes by other connections only.
+        return self.db.execute("PRAGMA data_version").fetchone()[0], self.db.total_changes
+
+    def read_tail(self):
         with self.db as db:
+            db.execute("BEGIN")
+            version = self._version()
+            return version, (self.recent(False, 10000), self.recent(True, 10000))
+
+    def apply(self, fills, groups, started=None, *, group_high=0, ordered=False):
+        with self.db as db:
+            # A context manager alone doesn't start a transaction before SELECT.
+            # Serialize revision comparisons and updates even for group-only batches.
+            db.execute("BEGIN IMMEDIATE")
+            before = self._version()
             if started is not None:
                 db.execute("INSERT INTO sync SELECT ? WHERE NOT EXISTS (SELECT 1 FROM sync)", (started,))
-            for r in sorted(fills, key=trade_id):
+            for r in fills if ordered else sorted(fills, key=trade_id):
                 if self.account not in (int(r["ask_account_id"]), int(r["bid_account_id"])):
                     raise ValueError("Unexpected fill account")
                 db.execute(
@@ -232,6 +259,14 @@ class Ledger:
                     "INSERT OR REPLACE INTO grouped VALUES (?,?,?,?,?,?)",
                     (*key, str(last), int(r["last_timestamp"]), json.dumps(r)),
                 )
+
+            # A live update can arrive ahead of missing groups, so only REST
+            # recovery can advance this checkpoint. Commit it with its rows.
+            if group_high:
+                current = db.execute("SELECT last FROM group_sync WHERE singleton=1").fetchone()
+                if not current or group_high > int(current[0]):
+                    db.execute("INSERT OR REPLACE INTO group_sync VALUES (1,?)", (str(group_high),))
+            return before, self._version()
 
     def recent(self, grouped=False, limit=100):
         if not 1 <= limit <= 10000:
@@ -296,39 +331,54 @@ class Ledger:
         self._markers = {h: n for h, n in self._markers.items() if h not in hashes}
 
 
-def recover(account, token, checkpoint, *, backfill=False):
-    """Cold start takes one page. Later recoveries overlap the durable fill checkpoint."""
-    high, ts = checkpoint
+def group_watermark(rows):
+    return max((int(identifier(row["last_trade_id"])) for row in rows), default=0)
 
+
+def history_pages(account, token, checkpoint, grouped, *, backfill=False):
+    high, ts = checkpoint[:2]
+    group_high, group_ts = checkpoint[2:] or (0, ts)
+    path = "/api/v1/aggregatedTrades" if grouped else "/api/v1/trades"
+    params = dict(account_index=account, limit=100)
+    if grouped and group_ts and not backfill:
+        # Keep the one-minute overlap on the live aggregate stream so a long
+        # healthy session needn't replay every order since its last REST sync.
+        params["start_timestamp"] = max(1737072000000, group_ts - 60000)
+    if not grouped:
+        params.update(sort_by="trade_id", sort_dir="desc")
+    cursors = set()
+    for page in itertools.count() if backfill else range(25):
+        if page:
+            time.sleep(1.0 if backfill else 0.35)
+        reply = request(path, auth=token() if callable(token) else token, **params)
+        if reply.get("code") != 200 or not isinstance(reply.get("trades"), list):
+            raise RuntimeError("History unavailable")
+        batch = reply["trades"]
+        cursor = reply.get("next_cursor")
+        if cursor and (cursor in cursors or not batch):
+            raise RuntimeError("History cursor stalled")
+        yield batch
+        if not cursor:
+            return
+        if not backfill:
+            if ts is None:
+                return
+            if grouped:
+                # The endpoint sorts *orders*, then flattens subgroups by role.
+                # A single old subgroup inside a newer order isn't a page boundary.
+                if group_high and group_watermark(batch) <= group_high:
+                    return
+            elif any(trade_id(r) <= high or (not high and int(r["timestamp"]) < ts - 60000) for r in batch):
+                return
+        cursors.add(cursor)
+        params["cursor"] = cursor
+    raise RuntimeError("History gap exceeds recovery budget. Run sh scripts/setup.sh --backfill")
+
+
+def recover(account, token, checkpoint, *, backfill=False):
+    """Cold start takes one page. Later recoveries overlap durable checkpoints."""
     def read(grouped):
-        path = "/api/v1/aggregatedTrades" if grouped else "/api/v1/trades"
-        params = dict(account_index=account, limit=100)
-        if grouped and ts:
-            params["start_timestamp"] = max(1737072000000, ts - 60000)
-        if not grouped:
-            params.update(sort_by="trade_id", sort_dir="desc")
-        rows, cursors = [], set()
-        for page in itertools.count() if backfill else range(25):
-            if page:
-                time.sleep(1.0 if backfill else 0.35)
-            reply = request(path, auth=token() if callable(token) else token, **params)
-            if reply.get("code") != 200 or not isinstance(reply.get("trades"), list):
-                raise RuntimeError("History unavailable")
-            batch = reply["trades"]
-            rows.extend(batch)
-            cursor = reply.get("next_cursor")
-            if not cursor or (ts is None and not backfill):
-                return rows
-            if (
-                ts is not None
-                and not grouped
-                and any(trade_id(r) <= high or (not high and int(r["timestamp"]) < ts - 60000) for r in batch)
-            ):
-                return rows
-            if cursor in cursors or not batch:
-                raise RuntimeError("History cursor stalled")
-            cursors.add(cursor)
-            params["cursor"] = cursor
-        raise RuntimeError("History gap exceeds recovery budget. Run sh scripts/setup.sh --backfill")
+        pages = history_pages(account, token, checkpoint, grouped, backfill=backfill)
+        return [row for page in pages for row in page]
 
     return read(False), read(True)

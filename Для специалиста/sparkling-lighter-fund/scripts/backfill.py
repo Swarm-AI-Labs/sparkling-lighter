@@ -2,20 +2,45 @@
 
 import asyncio
 import fcntl
+import json
 import os
-from sparkling_terms import CHAIN_ID
+import sqlite3
+import tempfile
 import time
+from contextlib import closing
+from pathlib import Path
 
 from fund_config import API, credentials
-from history import Ledger, recover
+from history import Ledger, group_watermark, history_pages
+from sparkling_terms import CHAIN_ID
 
 
 def backfill(ledger, token):
     started = int(time.time() * 1000)
-    # Advance neither high-water mark if either feed fails midway.
-    fills, groups = recover(ledger.account, token, ledger.checkpoint(), backfill=True)
-    ledger.apply(fills, groups, started)
-    return len(fills), len(groups)
+    # Explicit repair scans both streams to exhaustion, including gaps below
+    # a known ID. Spool pages privately without holding the live DB write lock
+    # during network waits. Publish only after both scans finish successfully.
+    with tempfile.TemporaryDirectory(dir=ledger.folder) as tmp:
+        with closing(sqlite3.connect(Path(tmp) / "pages.db")) as stage:
+            stage.execute("CREATE TABLE pages (grouped INTEGER, payload TEXT)")
+            counts = [0, 0]
+            group_high = 0
+            for grouped in (False, True):
+                for batch in history_pages(ledger.account, token, (0, None), grouped, backfill=True):
+                    if grouped:
+                        group_high = max(group_high, group_watermark(batch))
+                    counts[grouped] += len(batch)
+                    stage.execute("INSERT INTO pages VALUES (?,?)", (grouped, json.dumps(batch)))
+
+            def rows(grouped):
+                # Raw fills are fetched newest first. Insert oldest first for since().
+                for (raw,) in stage.execute(
+                    "SELECT payload FROM pages WHERE grouped=? ORDER BY rowid DESC", (grouped,)
+                ):
+                    yield from reversed(json.loads(raw))
+
+            ledger.apply(rows(False), rows(True), started, group_high=group_high, ordered=True)
+            return tuple(counts)
 
 
 async def main():

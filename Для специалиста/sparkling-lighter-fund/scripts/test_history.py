@@ -1,7 +1,7 @@
 """Upgrade and offline recovery without touching any account."""
 
-import sqlite3
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -130,6 +130,73 @@ class HistoryTests(unittest.TestCase):
 
     @patch("history.time.sleep")
     @patch("history.request")
+    def test_subgroups_do_not_truncate_aggregate_recovery(self, request, sleep):
+        # REST sorts orders, not the individual role/type rows within each order.
+        newest = dict(self.event(event=130), order_id="7")
+        old_role = dict(self.event(event=10), order_id="7", role="maker")
+        middle = self.event(event=110)
+        overlap = self.event(event=100)
+        request.side_effect = [
+            dict(code=200, trades=[]),
+            dict(code=200, trades=[newest, old_role], next_cursor="a"),
+            dict(code=200, trades=[middle], next_cursor="b"),
+            dict(code=200, trades=[overlap], next_cursor="c"),
+        ]
+        fills, groups = recover(1, "token", (140, 1793808698879, 100, 1793808698879))
+        self.assertEqual(fills, [])
+        self.assertEqual(groups, [newest, old_role, middle, overlap])
+        self.assertEqual(request.call_count, 4)
+
+    def test_live_delta_never_advances_rest_checkpoint(self):
+        ledger = Ledger(1, self.root)
+        ledger.apply([], [self.event()], 1793808698879, group_high=123)
+        live_time = 1793908698879
+        ledger.apply([], [dict(self.event(event=130), last_timestamp=live_time)])
+        with self.assertRaises(ValueError):
+            ledger.apply([], [self.event(event=140), dict(self.event(), fee="4")], group_high=140)
+        ledger.close()
+        ledger = Ledger(1, self.root)
+        self.addCleanup(ledger.close)
+        self.assertEqual(ledger.checkpoint(), (0, 1793808698879, 123, live_time))
+        with patch("history.request", return_value=dict(code=200, trades=[])) as request:
+            recover(1, "token", ledger.checkpoint())
+        self.assertEqual(request.call_args.kwargs["start_timestamp"], live_time - 60000)
+        self.assertEqual(len(ledger.recent(True)), 2)
+
+    @patch("history.time.sleep")
+    @patch("history.request")
+    def test_backfill_stalled_cursor_preserves_prior_state(self, request, sleep):
+        ledger = Ledger(1, self.root)
+        self.addCleanup(ledger.close)
+        ledger.apply([], [self.event()], 1793808698879, group_high=123)
+        before = ledger.checkpoint()
+        request.side_effect = [
+            dict(code=200, trades=[]),
+            dict(code=200, trades=[self.event(event=130)], next_cursor="repeat"),
+            dict(code=200, trades=[self.event(event=129)], next_cursor="repeat"),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "cursor stalled"):
+            backfill(ledger, "token")
+        self.assertEqual(ledger.checkpoint(), before)
+        self.assertEqual(ledger.recent(True), [self.event()])
+        self.assertFalse(any(path.is_dir() for path in ledger.folder.iterdir()))
+
+    def test_snapshot_refreshes_unrelated_rows_written_by_second_key(self):
+        from feed import Stream
+
+        first = Ledger(1, self.root)
+        self.addCleanup(first.close)
+        second = Ledger(1, self.root)
+        self.addCleanup(second.close)
+        stream = Stream(1, first)
+        stream._tail = stream._commit_history([], [self.event()], 1793808698879)
+        second.apply([], [self.event(event=130)])
+        stream._tail = stream._commit_history([], [self.event(event=131)])
+        self.assertEqual(stream._tail[1], first.recent(True))
+        self.assertEqual(len(stream._tail[1]), 3)
+
+    @patch("history.time.sleep")
+    @patch("history.request")
     def test_manual_recovery_crosses_page_limit(self, request, sleep):
         ledger = Ledger(1, self.root)
         self.addCleanup(ledger.close)
@@ -152,6 +219,7 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(backfill(ledger, lambda: "token"), (2600, 0))
         self.assertEqual(ledger.checkpoint()[0], 2600)
         self.assertEqual(len(ledger.recent(limit=3000)), 2600)
+        self.assertEqual([r["trade_id"] for _, r in ledger.since(0, 3000)], list(range(1, 2601)))
         self.assertEqual(ledger.pending(2), {"h": 5})
 
     @patch("history.time.sleep")

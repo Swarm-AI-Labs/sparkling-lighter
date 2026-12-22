@@ -35,6 +35,7 @@ async def run(path):
         if client.unresolved: return 'pending'
         client.stream.require()
         if client.account_index!=idx: return 'invalid'
+        if not client.trading_ready: return 'unverified'
         return 'verified '+str(idx)
     finally:
         if client: await client.close()

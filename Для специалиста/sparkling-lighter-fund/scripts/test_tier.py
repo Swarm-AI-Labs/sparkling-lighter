@@ -3,6 +3,9 @@
 import asyncio
 import contextlib
 import io
+import os
+from pathlib import Path
+import tempfile
 import sys
 import unittest
 from sparkling_terms import load
@@ -28,6 +31,12 @@ def limits(tier):
 
 class TestTier(unittest.TestCase):
     def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.enter(patch.dict(os.environ, SPARKLING_STATE_DIR=str(self.root)))
+        os.environ.pop("SPARKLING_FUND_ENV", None)
+        self.enter(patch.object(o, "ENV", self.root / "test.env"))
         self.client_state = {
             "approved_integrators": [
                 dict(
@@ -48,6 +57,7 @@ class TestTier(unittest.TestCase):
         self.client.create_auth_token_with_expiry.return_value = ("test-token", None)
         self.client.close = AsyncMock()
         self.client.check_client.return_value = None
+        self.client.nonce_manager.async_next_nonce = AsyncMock(return_value=(100, 7))
 
     def enter(self, ctx):
         value = ctx.__enter__()
@@ -97,12 +107,14 @@ class TestTier(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 asyncio.run(o.main([]))
         self.confirm.assert_not_called()
-        self.client.approve_integrator.assert_not_called()
+        self.client.sign_approve_integrator.assert_not_called()
+        self.client.send_tx.assert_not_called()
 
     def test_approval_keeps_tier(self):
         sdk = Mock()
         sdk.SignerClient.return_value = self.client
-        self.client.approve_integrator = AsyncMock(return_value=(None, Mock(code=200), None))
+        self.client.sign_approve_integrator.return_value = (1, "fixture", "digest", None)
+        self.client.send_tx = AsyncMock(return_value=Mock(code=200, tx_hash="digest"))
         self.api.side_effect = [limits("advanced")]
         self.confirm.side_effect = ["APPROVE"]
         with (
@@ -112,7 +124,11 @@ class TestTier(unittest.TestCase):
             patch.object(o, "account", side_effect=[{}, self.client_state, self.client_state]),
         ):
             asyncio.run(o.main([]))
-        kw = self.client.approve_integrator.await_args.kwargs
+        self.client.send_tx.assert_awaited_once_with(tx_type=1, tx_info="fixture")
+        kw = self.client.sign_approve_integrator.call_args.kwargs
+        self.assertEqual((kw["api_key_index"], kw["nonce"]), (100, 7))
+        with o.exclusive_slot(INDEX, 100) as (_, _, floor):
+            self.assertEqual(floor, 8)
         self.assertEqual(
             (
                 kw["integrator_account_index"],
@@ -124,6 +140,115 @@ class TestTier(unittest.TestCase):
             (TEST_ID, TEST_FEE, TEST_FEE, 0, 0),
         )
         self.assertIn("Ready.", self.output.getvalue())
+
+    def test_approval_lost_ack_retains_marker(self):
+        self.client.sign_approve_integrator.return_value = (1, "fixture", "digest", None)
+        self.client.send_tx = AsyncMock(side_effect=TimeoutError)
+        self.api.return_value = limits("advanced")
+        self.confirm.return_value = "APPROVE"
+        with (
+            patch("lighter.SignerClient", return_value=self.client),
+            patch.object(o, "wallet", return_value=("fixture", INDEX)),
+            patch.object(o, "saved", return_value=(INDEX, 100, "test-key")),
+            patch.object(o, "account", return_value={}),
+            self.assertRaises(TimeoutError),
+        ):
+            asyncio.run(o.main([]))
+        with contextlib.closing(o.Ledger(INDEX, None)) as ledger:
+            self.assertEqual(ledger.pending(100), {"digest": 7})
+        with self.assertRaises(SystemExit), o.exclusive_slot(INDEX, 100):
+            self.fail("Approval key must remain blocked")
+
+    def test_approval_excludes_unresolved_key_and_stale_nonce(self):
+        for reason in ("pending", "accepted", "floor"):
+            with self.subTest(reason=reason):
+                with o.exclusive_slot(INDEX, 100) as (ledger, _, _):
+                    if reason == "floor":
+                        ledger.settle(100, {}, 8)
+                    else:
+                        ledger.mark(["fixture"], 100, [7])
+                        if reason == "accepted":
+                            ledger.acknowledge(100, ["fixture"], 0)
+                self.api.return_value = limits("advanced")
+                self.confirm.return_value = "APPROVE"
+                with (
+                    patch("lighter.SignerClient", return_value=self.client),
+                    patch.object(o, "wallet", return_value=("fixture", INDEX)),
+                    patch.object(o, "saved", return_value=(INDEX, 100, "test-key")),
+                    patch.object(o, "account", return_value={}),
+                    self.assertRaises(SystemExit),
+                ):
+                    asyncio.run(o.main([]))
+                self.client.sign_approve_integrator.assert_not_called()
+                with contextlib.closing(o.Ledger(INDEX, None)) as ledger:
+                    if reason == "pending":
+                        self.assertEqual(ledger.pending(100), {"fixture": 7})
+                        ledger.resolve(["fixture"])
+                    if reason == "accepted":
+                        self.assertEqual(ledger.load_pending(100)[0], {"fixture": 7})
+                        ledger.settle(100, {"fixture": 7}, 0)
+
+    def test_key_list_rejects_malformed_and_duplicate_records(self):
+        row = dict(account_index=INDEX, api_key_index=100, public_key="0x" + "1" * 80)
+        for changes in (dict(api_key_index="100"), dict(public_key="0"), dict(account_index=INDEX + 1)):
+            with self.subTest(changes=changes), self.assertRaises(SystemExit):
+                o.free_slot(dict(code=200, api_keys=[{**row, **changes}]), INDEX)
+        with self.assertRaises(SystemExit):
+            o.free_slot(dict(code=200, api_keys=[row, row]), INDEX)
+        self.assertEqual(o.free_slot(dict(code=200, api_keys=[row]), INDEX), 101)
+
+    def test_slot_occupied_during_confirmation(self):
+        occupied = dict(account_index=INDEX, api_key_index=100, public_key="0x" + "1" * 80)
+        with (
+            patch("lighter.SignerClient", return_value=self.client),
+            patch("lighter.create_api_key", return_value=("fixture", "public", None)),
+            patch.object(o, "wallet", return_value=("fixture", INDEX)),
+            patch.object(
+                o,
+                "available_keys",
+                side_effect=[dict(code=200, api_keys=[]), dict(code=200, api_keys=[occupied])],
+            ),
+            self.assertRaises(SystemExit),
+        ):
+            asyncio.run(o.register())
+        self.client.change_api_key.assert_not_called()
+        self.assertFalse(o.ENV.exists())
+
+    def test_registration_resumes_only_with_confirmation_and_same_pair(self):
+        self.client.change_api_key = AsyncMock(side_effect=[(None, "lost response"), (Mock(code=200), None)])
+        with (
+            patch("lighter.SignerClient", return_value=self.client),
+            patch("lighter.create_api_key", return_value=("fixture", "public", None)) as create,
+            patch.object(o, "wallet", return_value=("fixture", INDEX)),
+            patch.object(o, "available_keys", return_value=dict(code=200, api_keys=[])),
+        ):
+            with self.assertRaises(SystemExit):
+                asyncio.run(o.register())
+            pair = o.credentials(o.ENV)
+            self.confirm.return_value = ""
+            with self.assertRaises(SystemExit):
+                asyncio.run(o.register(pair))
+            self.client.change_api_key.assert_awaited_once()
+            self.confirm.return_value = str(INDEX)
+            self.assertEqual(asyncio.run(o.register(pair))[0], pair)
+            create.assert_called_once()
+            self.assertEqual(
+                [x.kwargs["new_pubkey"] for x in self.client.change_api_key.await_args_list],
+                ["public", "public"],
+            )
+
+    def test_duplicate_and_relative_settings(self):
+        from history import state_root
+
+        with self.assertRaises(ValueError):
+            state_root("relative")
+        with self.assertRaises(ValueError):
+            o.credentials("relative.env")
+        o.save_pair(INDEX, 100, "fixture", "public")
+        with o.ENV.open("a") as out:
+            out.write("LIGHTER_ACCOUNT_INDEX=123\n")
+        with self.assertRaises(ValueError):
+            o.credentials(o.ENV)
 
     def test_fee_display_and_attribution(self):
         self.change(limits("plus"))

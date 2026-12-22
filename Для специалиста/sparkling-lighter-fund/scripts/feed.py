@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-from history import recover, trade_id, group_key, AggregateConflict
+from history import recover, trade_id, group_key, group_watermark, AggregateConflict
 
 from sparkling_terms import WS_URL as URL, NETWORK
 
@@ -56,6 +56,7 @@ API_REJECTIONS = frozenset(
         *range(21504, 21509),
         *range(21511, 21517),
         *range(21518, 21522),
+        21600,  # Inactive cancellation, only a correlated API refusal without a hash.
         *range(21700, 21730),
         *range(21733, 21746),
         21747,
@@ -151,6 +152,8 @@ class Stream:
         self.markets, self.history = tuple(dict.fromkeys(markets)), history
         self.channels = {f"{name}:{account}" for name in PUBLIC + (PRIVATE if prepare else ())}
         self.channels.update(f"order_book:{m}" for m in self.markets)
+        self.cancel_only = False
+        self._full_channels = self.channels.copy()
         self.ready, self.signal = asyncio.Event(), asyncio.Event()
         self.pending = {}
         self.on_tx = None
@@ -179,6 +182,8 @@ class Stream:
 
     def snapshot(self, limit=100):
         self.require()
+        if self.cancel_only:
+            raise NotReady("Cancellation-only connection has no trading snapshot")
         if self._history_dirty:
             raise NotReady("Waiting for history commit")
         if not 1 <= limit <= 10000:
@@ -203,7 +208,7 @@ class Stream:
 
     async def order_book_orders(self, market_index, limit=100, **kw):
         self.require()
-        if market_index not in self.books:
+        if self.cancel_only or market_index not in self.books:
             raise NotReady("Subscribe to this order book at connect()")
         return self.books[market_index].depth(limit)
 
@@ -258,10 +263,14 @@ class Stream:
                 await asyncio.sleep(delay + random.uniform(0, delay / 3))
                 delay = min(60, delay * 2)
 
-    def _commit_history(self, fills, groups, started=None):
-        self.ledger.apply(fills, groups, started)
-        if started is not None:
-            return tuple(self.ledger.recent(grouped, 10000) for grouped in (False, True))
+    def _commit_history(self, fills, groups, started=None, group_high=0):
+        before, after = self.ledger.apply(fills, groups, started, group_high=group_high)
+        if started is not None or before != getattr(self, "_tail_version", None):
+            # Another writer may already have stored a newer revision. Read
+            # both views from one SQLite snapshot before resuming delta merges.
+            self._tail_version, tail = self.ledger.read_tail()
+            return tail
+        self._tail_version = after
         # Merge a committed batch into the bounded snapshot, including late fills.
         result = []
         for grouped, incoming in enumerate((fills, groups)):
@@ -308,6 +317,9 @@ class Stream:
         self._history_queue = asyncio.Queue(maxsize=256)
         self._history_dirty = False
         self.ws = ws
+        self.channels = (
+            {f"{name}:{self.account}" for name in PRIVATE} if self.cancel_only else self._full_channels
+        )
         self.waiting = set(self.channels)
         self.state, self.stats, self.orders, self.txs = {}, {}, {}, {}
         self.books = {m: Book() for m in self.markets}
@@ -330,6 +342,14 @@ class Stream:
                 await asyncio.wait_for(self.subscribed.wait(), 15)
             except asyncio.TimeoutError:
                 raise NotReady("Missing snapshots: " + ",".join(sorted(self.waiting))) from None
+            if self.cancel_only:
+                if reader.done() or getattr(ws, "close_code", None) is not None:
+                    raise NotReady("Disconnected during authentication")
+                self.buffer = None
+                self.generation += 1
+                self.ready.set()
+                self.notify()
+                return
             fills, groups = [], []
             if self.history:
                 fills, groups = await asyncio.to_thread(
@@ -339,7 +359,7 @@ class Stream:
                 raise NotReady("Disconnected during recovery")
             buffered, self.buffer = self.buffer, None
             self._tail = await self.ledger.run(
-                self._commit_history, fills + buffered[0], groups + buffered[1], started
+                self._commit_history, fills + buffered[0], groups + buffered[1], started, group_watermark(groups)
             )
             if reader.done() or getattr(ws, "close_code", None) is not None:
                 raise NotReady("Disconnected during history commit")
