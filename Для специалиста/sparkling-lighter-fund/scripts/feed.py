@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-from history import recover, trade_id, group_key, group_watermark, AggregateConflict
+from history import recover, trade_id, group_key, group_watermark, AggregateConflict, HistoryRetry
 
 from sparkling_terms import WS_URL as URL, NETWORK
 
@@ -159,6 +159,7 @@ class Stream:
         self.cancel_only = False
         self.retry_verification = False
         self._retry_delay = 5
+        self._history_retry_at = 0
         self.submission_busy = lambda: False
         self._full_channels = self.channels.copy()
         self.ready, self.signal = asyncio.Event(), asyncio.Event()
@@ -267,6 +268,8 @@ class Stream:
                 )
                 if status in (405, 429) or isinstance(exc, Throttled) or "recovery budget" in str(exc):
                     delay = 60
+                if isinstance(exc, HistoryRetry):
+                    delay = max(delay, exc.delay)
                 await asyncio.sleep(delay + random.uniform(0, delay / 3))
                 delay = min(60, delay * 2)
 
@@ -324,6 +327,11 @@ class Stream:
         self._history_queue = asyncio.Queue(maxsize=256)
         self._history_dirty = False
         self.ws = ws
+        # A dropped socket during the cooldown must not trigger an early history read.
+        remaining = self._history_retry_at - time.monotonic()
+        if self.prepare and not self.cancel_only and remaining > 0:
+            self.cancel_only = self.retry_verification = True
+            self._retry_delay = max(5, remaining)
         self.channels = (
             {f"{name}:{self.account}" for name in PRIVATE} if self.cancel_only else self._full_channels
         )
@@ -383,6 +391,7 @@ class Stream:
             # The private socket remains usable during backoff. Do not start
             # a planned reconnect while an order or cancellation is in flight.
             await asyncio.sleep(self._retry_delay)
+            self._history_retry_at = 0
             self._retry_delay = min(60, self._retry_delay * 2)
             while self.pending or self.submission_busy():
                 await asyncio.sleep(0.1)
@@ -412,8 +421,11 @@ class Stream:
                     self.generation += 1
                     self.ready.set()
                 self.notify()
-                self.retry_verification = isinstance(exc, (OSError, sqlite3.OperationalError))
-                if getattr(exc, "code", None) in (405, 429):
+                self.retry_verification = isinstance(exc, (HistoryRetry, OSError, sqlite3.OperationalError))
+                if isinstance(exc, HistoryRetry):
+                    self._retry_delay = max(self._retry_delay, exc.delay)
+                    self._history_retry_at = time.monotonic() + self._retry_delay
+                elif getattr(exc, "code", None) in (405, 429):
                     self._retry_delay = 60
             if self.retry_verification:
                 await retry_when_idle()

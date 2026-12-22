@@ -121,6 +121,9 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS sync(started INTEGER);
             CREATE TABLE IF NOT EXISTS group_sync(singleton INTEGER PRIMARY KEY, last TEXT NOT NULL);
             """)
+        # Only the event loop may authorize retirement, after its last
+        # receipt check. This set never has to survive a process crash.
+        self._retired = set()
         self.journal = sqlite3.connect(journal, timeout=5, check_same_thread=False)
         journal.chmod(0o600)
         try:
@@ -228,9 +231,15 @@ class Ledger:
             old.execute("DROP TABLE pending")
 
     def close(self):
-        self.journal.close()
-        if self.db is not None:
-            self.db.close()
+        try:
+            if self._retired:
+                with self.journal as db:
+                    self._prune_retired(db)
+                self._retired.clear()
+        finally:
+            self.journal.close()
+            if self.db is not None:
+                self.db.close()
 
     def checkpoint(self):
         row = self.db.execute("SELECT started FROM sync").fetchone()
@@ -314,12 +323,14 @@ class Ledger:
     def mark(self, hashes, slot, nonces):
         entries = [(h, slot, n) for h, n in zip(hashes, nonces, strict=True)]
         with self.journal as db:
+            self._prune_retired(db)
             db.executemany("INSERT INTO pending VALUES (?,?,?)", entries)
             db.executemany(
                 "UPDATE interrupted SET outcome=NULL WHERE hash=? AND slot=?",
                 [(h, slot) for h, _, _ in entries],
             )
             db.executemany("DELETE FROM accepted WHERE hash=? AND slot=? AND nonce=?", entries)
+        self._retired.clear()
         self._markers = {**self._markers, **{h: n for h, _, n in entries}}
 
     @staticmethod
@@ -370,7 +381,28 @@ class Ledger:
                 db.execute("UPDATE interrupted SET outcome=? WHERE slot=? AND hash=?", (outcome, slot, h))
 
     def commit_resolution(self, slot, hashes):
-        # The event loop has compared receipts after the worker returned.
+        # Only a persisted execution floor is safe to substitute for a marker
+        # while the event loop can still see a conflicting receipt.
+        with self.journal as db:
+            db.executemany(
+                "DELETE FROM resolving WHERE slot=? AND hash=? "
+                "AND nonce < (SELECT floor FROM executed WHERE slot=?)",
+                [(slot, h, slot) for h in hashes],
+            )
+
+    def confirm_resolution(self, slot, hashes):
+        # No await or I/O between the caller's final validation and this vote.
+        self._retired.update((slot, h) for h in hashes)
+
+    def _prune_retired(self, db):
+        # Run in the next mark transaction (or during a clean close). A crash
+        # before this point conservatively reopens the prior reconciliation.
+        if self._retired:
+            db.executemany("DELETE FROM resolving WHERE slot=? AND hash=?", self._retired)
+            db.executemany("DELETE FROM conflicts WHERE slot=? AND hash=?", self._retired)
+
+    def clear_resolution(self, slot, hashes):
+        """Operator has independently reconciled these submissions."""
         with self.journal as db:
             pairs = [(slot, h) for h in hashes]
             db.executemany("DELETE FROM resolving WHERE slot=? AND hash=?", pairs)
@@ -406,47 +438,70 @@ def group_watermark(rows):
     return max((int(identifier(row["last_trade_id"])) for row in rows), default=0)
 
 
-def _retry_delay(value, code, attempt):
+_HISTORY_THROTTLES = (405, 429, 23000)
+
+
+class HistoryRetry(RuntimeError):
+    """Retry recovery on a fresh snapshot after the server cooldown."""
+
+    def __init__(self, delay):
+        super().__init__("History unavailable")
+        self.delay = delay
+
+
+def _retry_delay(value, code, attempt, *, backfill):
+    throttled = code in _HISTORY_THROTTLES
+    if backfill:
+        default = (30 if throttled else 1) * 2**attempt
+    else:
+        default = 60 if throttled else 5
     if value is None:
-        return (30 if code == 429 else 1) * 2**attempt
+        return default
     raw = str(value).strip()
     try:
         if raw.isascii() and raw.isdecimal():
-            delay = int(raw)
+            delay = float(int(raw))
         else:
             delay = parsedate_to_datetime(raw).timestamp() - time.time()
     except (ValueError, TypeError, OverflowError, OSError):
+        if not backfill:
+            return default
         raise RuntimeError("Invalid Retry-After for history request") from None
-    if delay > 60:
+    if backfill and delay > 60:
         raise RuntimeError("Backfill paused. Retry-After exceeds 60 seconds")
     return max(1, delay)
 
 
-def _backfill_page(path, token, params):
-    # Retry only these two read-only endpoints and keep the cursor unchanged.
-    for attempt in range(3):
+def _history_page(path, token, params, *, backfill):
+    # Only manual backfill retries inline, retaining the cursor and refreshing
+    # auth. Startup returns immediately so cancellations stay available.
+    for attempt in range(3 if backfill else 1):
         auth = token() if callable(token) else token
         retry_after = None
         try:
             reply = request(path, auth=auth, **params)
-            code = reply.get("code")
-            retry_after = reply.get("retry_after")
         except HTTPError as exc:
             code = exc.code
             retry_after = (exc.headers or {}).get("Retry-After")
             exc.close()
         except (TimeoutError, URLError) as exc:
-            if isinstance(exc, URLError) and not isinstance(exc.reason, TimeoutError):
+            if not backfill or (isinstance(exc, URLError) and not isinstance(exc.reason, TimeoutError)):
                 raise
             code = None
         else:
+            code = reply.get("code") if isinstance(reply, dict) else None
+            if type(code) is not int:
+                raise RuntimeError("History unavailable")
             if code == 200:
                 return reply
-            if code is None:
-                raise RuntimeError("History unavailable")
-        if attempt == 2 or (code is not None and code != 429 and code not in range(500, 600)):
+            retry_after = reply.get("retry_after")
+        temporary = code is None or code in _HISTORY_THROTTLES or code in range(500, 600)
+        if attempt == 2 or not temporary:
             raise RuntimeError("History unavailable")
-        time.sleep(_retry_delay(retry_after, code, attempt))
+        delay = _retry_delay(retry_after, code, attempt, backfill=backfill)
+        if not backfill:
+            raise HistoryRetry(delay)
+        time.sleep(delay)
 
 
 def history_pages(account, token, checkpoint, grouped, *, backfill=False):
@@ -462,11 +517,8 @@ def history_pages(account, token, checkpoint, grouped, *, backfill=False):
     for page in itertools.count() if backfill else range(25):
         if page:
             time.sleep(1.0 if backfill else 0.35)
-        if backfill:
-            reply = _backfill_page(path, token, params)
-        else:
-            reply = request(path, auth=token() if callable(token) else token, **params)
-        if reply.get("code") != 200 or not isinstance(reply.get("trades"), list):
+        reply = _history_page(path, token, params, backfill=backfill)
+        if not isinstance(reply.get("trades"), list):
             raise RuntimeError("History unavailable")
         batch = reply["trades"]
         cursor = reply.get("next_cursor")

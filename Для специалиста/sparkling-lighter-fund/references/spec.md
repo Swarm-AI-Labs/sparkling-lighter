@@ -1,4 +1,4 @@
-# Sparkling × Lighter Core · 1.7.0
+# Sparkling × Lighter Core · 1.7.1
 
 ## Условия
 

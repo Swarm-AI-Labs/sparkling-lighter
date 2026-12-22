@@ -1,5 +1,6 @@
 """Upgrade and offline recovery without touching any account."""
 
+import asyncio
 import json
 import sqlite3
 import tempfile
@@ -9,7 +10,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 from backfill import backfill
-from history import Ledger, recover, state_root
+from history import HistoryRetry, Ledger, recover, state_root
 
 
 class HistoryTests(unittest.TestCase):
@@ -176,6 +177,30 @@ class HistoryTests(unittest.TestCase):
 
     @patch("history.time.sleep")
     @patch("history.request")
+    def test_startup_classifies_history_errors_without_sleeping(self, request, sleep):
+        for response, delay in (
+            (dict(code=429), 60),
+            (dict(code=429, retry_after=90), 90),
+            (HTTPError("mock", 429, "busy", {"Retry-After": "90"}, None), 90),
+            (dict(code=405), 60),
+            (dict(code=23000), 60),
+            (dict(code=503), 5),
+            (HTTPError("mock", 503, "busy", {"Retry-After": "bad"}, None), 5),
+        ):
+            with self.subTest(response=response):
+                request.side_effect = [response]
+                with self.assertRaises(HistoryRetry) as retry:
+                    recover(1, "token", (0, None))
+                self.assertEqual(retry.exception.delay, delay)
+        for response in (dict(code=403), dict(code="429"), HTTPError("mock", 403, "denied", {}, None)):
+            request.side_effect = [response]
+            with self.assertRaises(RuntimeError) as error:
+                recover(1, "token", (0, None))
+            self.assertNotIsInstance(error.exception, HistoryRetry)
+        sleep.assert_not_called()
+
+    @patch("history.time.sleep")
+    @patch("history.request")
     def test_manual_retries_keep_page_and_refresh_auth(self, request, sleep):
         ledger = Ledger(1, self.root)
         self.addCleanup(ledger.close)
@@ -286,3 +311,58 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(request.call_count, 4)
         self.assertEqual(ledger.checkpoint(), (0, None))
         self.assertEqual(ledger.pending(2), {"h": 5})
+
+
+class StartupRecovery(unittest.IsolatedAsyncioTestCase):
+    async def test_cooldown_survives_socket_loss_then_restores_trading(self):
+        from feed import NotReady, Stream
+        from test_stream import Socket
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ledger = Ledger(1, tmp.name)
+        self.addCleanup(ledger.close)
+
+        async def prepare():
+            stream.cancel_only = stream.retry_verification = False
+            return "token"
+
+        stream = Stream(1, ledger, prepare=prepare)
+        self.addAsyncCleanup(stream.close)
+        first, second, third = Socket(), Socket(), Socket()
+        paused, resume = asyncio.Queue(), asyncio.Event()
+        sleep = asyncio.sleep
+
+        async def wait(seconds):
+            if seconds > 30:
+                paused.put_nowait(seconds)
+                await resume.wait()
+            else:
+                await sleep(0)
+
+        responses = [dict(code=429, retry_after=90), dict(code=200, trades=[]), dict(code=200, trades=[])]
+        with (
+            patch("feed.connect", side_effect=[first, second, third]),
+            patch("history.request", side_effect=responses) as request,
+            patch("feed.asyncio.sleep", wait),
+        ):
+            await stream.start(timeout=3)
+            self.assertEqual(await asyncio.wait_for(paused.get(), 3), 90)
+            self.assertTrue(stream.cancel_only and stream.retry_verification)
+            stream.require()
+            with self.assertRaises(NotReady):
+                stream.snapshot()
+            await first.queue.put(dict(type="shutdown"))
+            self.assertGreater(await asyncio.wait_for(paused.get(), 3), 80)
+            self.assertEqual(request.call_count, 1)
+            self.assertTrue(stream.cancel_only)
+            stream.require()
+            resume.set()
+
+            async def recovered():
+                while not stream.ready.is_set() or stream.cancel_only:
+                    await sleep(0.01)
+
+            await asyncio.wait_for(recovered(), 3)
+            self.assertEqual(stream.snapshot()["trades"], [])
+            self.assertEqual(request.call_count, 3)
