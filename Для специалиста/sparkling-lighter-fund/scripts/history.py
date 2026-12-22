@@ -2,6 +2,7 @@
 
 import asyncio
 from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 import itertools
 import json
 import os
@@ -9,6 +10,7 @@ import sqlite3
 import warnings
 import time
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 from fund_config import request
 from sparkling_terms import NETWORK
@@ -92,7 +94,7 @@ def check_revision(old, new):
 
 
 class Ledger:
-    def __init__(self, account, root):
+    def __init__(self, account, root, *, journal_only=False):
         self.account = account
         folder = state_root(root)
         self.folder = folder
@@ -105,18 +107,22 @@ class Ledger:
         journal = folder / f"pending-{int(account)}.db"
         if journal.is_symlink():
             raise PermissionError("Invalid pending file")
-        self.db = sqlite3.connect(path, timeout=5, check_same_thread=False)
-        path.chmod(0o600)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.executescript("""
-        CREATE TABLE IF NOT EXISTS fills(seq INTEGER PRIMARY KEY AUTOINCREMENT, market, id TEXT, ts INTEGER, row TEXT, UNIQUE(market,id));
-        CREATE INDEX IF NOT EXISTS fills_time ON fills(ts);
-        CREATE TABLE IF NOT EXISTS grouped(id TEXT, kind TEXT, role TEXT, last TEXT, ts INTEGER,
-            row TEXT, PRIMARY KEY(id,kind,role));
-        CREATE INDEX IF NOT EXISTS group_time ON grouped(ts);
-        CREATE TABLE IF NOT EXISTS sync(started INTEGER);
-        CREATE TABLE IF NOT EXISTS group_sync(singleton INTEGER PRIMARY KEY, last TEXT NOT NULL);
-        """)
+        self.db = None
+        if journal_only and path.exists() and not journal.exists():
+            raise RuntimeError("Migrate the legacy pending journal before opening a reserve key")
+        if not journal_only:
+            self.db = sqlite3.connect(path, timeout=5, check_same_thread=False)
+            path.chmod(0o600)
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS fills(seq INTEGER PRIMARY KEY AUTOINCREMENT, market, id TEXT, ts INTEGER, row TEXT, UNIQUE(market,id));
+            CREATE INDEX IF NOT EXISTS fills_time ON fills(ts);
+            CREATE TABLE IF NOT EXISTS grouped(id TEXT, kind TEXT, role TEXT, last TEXT, ts INTEGER,
+                row TEXT, PRIMARY KEY(id,kind,role));
+            CREATE INDEX IF NOT EXISTS group_time ON grouped(ts);
+            CREATE TABLE IF NOT EXISTS sync(started INTEGER);
+            CREATE TABLE IF NOT EXISTS group_sync(singleton INTEGER PRIMARY KEY, last TEXT NOT NULL);
+            """)
         self.journal = sqlite3.connect(journal, timeout=5, check_same_thread=False)
         journal.chmod(0o600)
         try:
@@ -129,8 +135,13 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS accepted(hash TEXT PRIMARY KEY, slot INTEGER, nonce INTEGER, UNIQUE(slot,nonce));
             CREATE TABLE IF NOT EXISTS executed(slot INTEGER PRIMARY KEY, floor INTEGER NOT NULL);
             """)
-            self._rekey_events()
-            self._migrate()
+            self.journal.executescript("""
+            CREATE TABLE IF NOT EXISTS resolving(hash TEXT PRIMARY KEY, slot INTEGER, nonce INTEGER);
+            CREATE TABLE IF NOT EXISTS interrupted(hash TEXT PRIMARY KEY, slot INTEGER, details TEXT, outcome TEXT);
+            """)
+            if self.db is not None:
+                self._migrate()
+                self._rekey_events()
             self._markers = {}
             self._writes = asyncio.Lock()
             self._history = asyncio.Lock()
@@ -155,6 +166,9 @@ class Ledger:
 
     def load_pending(self, slot):
         # The caller already owns the exclusive account+slot file lock.
+        with self.journal as db:
+            db.execute("INSERT OR IGNORE INTO pending SELECT * FROM resolving WHERE slot=?", (slot,))
+            db.execute("DELETE FROM resolving WHERE slot=?", (slot,))
         self._markers = self.pending(slot)
         accepted = dict(self.journal.execute("SELECT hash,nonce FROM accepted WHERE slot=?", (slot,)))
         row = self.journal.execute("SELECT floor FROM executed WHERE slot=?", (slot,)).fetchone()
@@ -205,7 +219,8 @@ class Ledger:
 
     def close(self):
         self.journal.close()
-        self.db.close()
+        if self.db is not None:
+            self.db.close()
 
     def checkpoint(self):
         row = self.db.execute("SELECT started FROM sync").fetchone()
@@ -213,10 +228,8 @@ class Ledger:
             "SELECT id,ts FROM fills ORDER BY ts DESC,length(id) DESC,id DESC LIMIT 1"
         ).fetchone()
         fills = (int(latest[0]), latest[1]) if latest else (0, row[0] if row else None)
-        groups = self.db.execute(
-            "SELECT last,(SELECT MAX(ts) FROM grouped) FROM group_sync WHERE singleton=1"
-        ).fetchone()
-        return (*fills, int(groups[0]), groups[1]) if groups else fills
+        groups = self.db.execute("SELECT last FROM group_sync WHERE singleton=1").fetchone()
+        return (*fills, int(groups[0])) if groups else fills
 
     def _version(self):
         # data_version changes on writes by other connections only.
@@ -324,6 +337,38 @@ class Ledger:
             db.executemany("DELETE FROM accepted WHERE slot=? AND hash=?", [(slot, h) for h in failed])
             self._record_floor(db, slot, floor)
 
+    def stage_resolution(self, slot, pending):
+        # A crash while awaiting the worker must still leave a recoverable hash.
+        with self.journal as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO resolving VALUES (?,?,?)", [(h, slot, n) for h, n in pending.items()]
+            )
+
+    def complete_resolution(self, slot, results):
+        with self.journal as db:
+            for h, outcome in results.items():
+                db.execute("UPDATE interrupted SET outcome=? WHERE slot=? AND hash=?", (outcome, slot, h))
+                db.execute("DELETE FROM resolving WHERE slot=? AND hash=?", (slot, h))
+
+    def remember(self, slot, details):
+        with self.journal as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO interrupted VALUES (?,?,?,NULL)",
+                [(h, slot, json.dumps(item)) for h, item in details.items()],
+            )
+
+    def interruptions(self, slot):
+        return {
+            h: {**json.loads(raw), "outcome": outcome}
+            for h, raw, outcome in self.journal.execute(
+                "SELECT hash,details,outcome FROM interrupted WHERE slot=?", (slot,)
+            )
+        }
+
+    def forget(self, slot, hashes):
+        with self.journal as db:
+            db.executemany("DELETE FROM interrupted WHERE slot=? AND hash=?", [(slot, h) for h in hashes])
+
     def resolve(self, hashes):
         hashes = set(hashes)
         with self.journal as db:
@@ -335,22 +380,66 @@ def group_watermark(rows):
     return max((int(identifier(row["last_trade_id"])) for row in rows), default=0)
 
 
+def _retry_delay(value, code, attempt):
+    if value is None:
+        return (30 if code == 429 else 1) * 2**attempt
+    raw = str(value).strip()
+    try:
+        if raw.isascii() and raw.isdecimal():
+            delay = int(raw)
+        else:
+            delay = parsedate_to_datetime(raw).timestamp() - time.time()
+    except (ValueError, TypeError, OverflowError, OSError):
+        raise RuntimeError("Invalid Retry-After for history request") from None
+    if delay > 60:
+        raise RuntimeError("Backfill paused. Retry-After exceeds 60 seconds")
+    return max(1, delay)
+
+
+def _backfill_page(path, token, params):
+    # Retry only these two read-only endpoints and keep the cursor unchanged.
+    for attempt in range(3):
+        auth = token() if callable(token) else token
+        retry_after = None
+        try:
+            reply = request(path, auth=auth, **params)
+            code = reply.get("code")
+            retry_after = reply.get("retry_after")
+        except HTTPError as exc:
+            code = exc.code
+            retry_after = (exc.headers or {}).get("Retry-After")
+            exc.close()
+        except (TimeoutError, URLError) as exc:
+            if isinstance(exc, URLError) and not isinstance(exc.reason, TimeoutError):
+                raise
+            code = None
+        else:
+            if code == 200:
+                return reply
+            if code is None:
+                raise RuntimeError("History unavailable")
+        if attempt == 2 or (code is not None and code != 429 and code not in range(500, 600)):
+            raise RuntimeError("History unavailable")
+        time.sleep(_retry_delay(retry_after, code, attempt))
+
+
 def history_pages(account, token, checkpoint, grouped, *, backfill=False):
     high, ts = checkpoint[:2]
-    group_high, group_ts = checkpoint[2:] or (0, ts)
+    group_high = checkpoint[2] if len(checkpoint) > 2 else 0
     path = "/api/v1/aggregatedTrades" if grouped else "/api/v1/trades"
     params = dict(account_index=account, limit=100)
-    if grouped and group_ts and not backfill:
-        # Keep the one-minute overlap on the live aggregate stream so a long
-        # healthy session needn't replay every order since its last REST sync.
-        params["start_timestamp"] = max(1737072000000, group_ts - 60000)
+    # No timestamp cutoff on aggregates. A newer live event (or raw fill)
+    # doesn't prove the intervening order revisions reached this client.
     if not grouped:
         params.update(sort_by="trade_id", sort_dir="desc")
     cursors = set()
     for page in itertools.count() if backfill else range(25):
         if page:
             time.sleep(1.0 if backfill else 0.35)
-        reply = request(path, auth=token() if callable(token) else token, **params)
+        if backfill:
+            reply = _backfill_page(path, token, params)
+        else:
+            reply = request(path, auth=token() if callable(token) else token, **params)
         if reply.get("code") != 200 or not isinstance(reply.get("trades"), list):
             raise RuntimeError("History unavailable")
         batch = reply["trades"]
@@ -377,6 +466,7 @@ def history_pages(account, token, checkpoint, grouped, *, backfill=False):
 
 def recover(account, token, checkpoint, *, backfill=False):
     """Cold start takes one page. Later recoveries overlap durable checkpoints."""
+
     def read(grouped):
         pages = history_pages(account, token, checkpoint, grouped, backfill=backfill)
         return [row for page in pages for row in page]

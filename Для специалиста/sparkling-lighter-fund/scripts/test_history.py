@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 from backfill import backfill
 from history import Ledger, recover, state_root
@@ -142,7 +143,7 @@ class HistoryTests(unittest.TestCase):
             dict(code=200, trades=[middle], next_cursor="b"),
             dict(code=200, trades=[overlap], next_cursor="c"),
         ]
-        fills, groups = recover(1, "token", (140, 1793808698879, 100, 1793808698879))
+        fills, groups = recover(1, "token", (140, 1793808698879, 100))
         self.assertEqual(fills, [])
         self.assertEqual(groups, [newest, old_role, middle, overlap])
         self.assertEqual(request.call_count, 4)
@@ -157,11 +158,62 @@ class HistoryTests(unittest.TestCase):
         ledger.close()
         ledger = Ledger(1, self.root)
         self.addCleanup(ledger.close)
-        self.assertEqual(ledger.checkpoint(), (0, 1793808698879, 123, live_time))
-        with patch("history.request", return_value=dict(code=200, trades=[])) as request:
+        self.assertEqual(ledger.checkpoint(), (0, 1793808698879, 123))
+        missing = dict(self.event(event=128), last_timestamp=live_time - 120000)
+
+        def page(path, **kw):
+            visible = (
+                path.endswith("aggregatedTrades")
+                and kw.get("start_timestamp", 0) <= missing["last_timestamp"]
+            )
+            return dict(code=200, trades=[missing] if visible else [])
+
+        with patch("history.request", side_effect=page):
+            fills, groups = recover(1, "token", ledger.checkpoint())
+        self.assertEqual(groups, [missing])
+        ledger.apply(fills, groups)
+        self.assertEqual(len(ledger.recent(True)), 3)
+
+    @patch("history.time.sleep")
+    @patch("history.request")
+    def test_manual_retries_keep_page_and_refresh_auth(self, request, sleep):
+        ledger = Ledger(1, self.root)
+        self.addCleanup(ledger.close)
+        request.side_effect = [
+            dict(code=200, trades=[]),
+            dict(code=200, trades=[self.event(event=130)], next_cursor="a"),
+            HTTPError("mock", 429, "busy", {"Retry-After": "9"}, None),
+            URLError(TimeoutError()),
+            dict(code=200, trades=[self.event()]),
+        ]
+        tokens = iter(["t1", "t2", "t3", "t4", "t5"])
+        self.assertEqual(backfill(ledger, lambda: next(tokens)), (0, 2))
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 9, 2])
+        for i, call in enumerate(request.call_args_list[2:], 3):
+            self.assertEqual(call.kwargs["cursor"], "a")
+            self.assertEqual(call.kwargs["auth"], f"t{i}")
+
+    @patch("history.time.sleep")
+    @patch("history.request")
+    def test_manual_retry_limits_and_no_automatic_retry(self, request, sleep):
+        ledger = Ledger(1, self.root)
+        self.addCleanup(ledger.close)
+        request.side_effect = [
+            HTTPError("mock", 503, "busy", {"Retry-After": "90"}, None),
+            HTTPError("mock", 503, "busy", {}, None),
+            dict(code=503),
+            dict(code=200, trades=[]),
+            dict(code=200, trades=[]),
+            dict(code=429),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "Retry-After"):
+            backfill(ledger, "token")
+        sleep.assert_not_called()
+        self.assertEqual(backfill(ledger, "token"), (0, 0))
+        self.assertEqual(sleep.call_count, 2)
+        with self.assertRaisesRegex(RuntimeError, "History unavailable"):
             recover(1, "token", ledger.checkpoint())
-        self.assertEqual(request.call_args.kwargs["start_timestamp"], live_time - 60000)
-        self.assertEqual(len(ledger.recent(True)), 2)
+        self.assertEqual(sleep.call_count, 2)
 
     @patch("history.time.sleep")
     @patch("history.request")
@@ -228,8 +280,9 @@ class HistoryTests(unittest.TestCase):
         ledger = Ledger(1, self.root)
         self.addCleanup(ledger.close)
         ledger.mark(["h"], 2, [5])
-        request.side_effect = [dict(code=200, trades=[dict(trade_id=1)]), dict(code=429)]
+        request.side_effect = [dict(code=200, trades=[dict(trade_id=1)])] + [dict(code=429)] * 3
         with self.assertRaises(RuntimeError):
             backfill(ledger, lambda: "token")
+        self.assertEqual(request.call_count, 4)
         self.assertEqual(ledger.checkpoint(), (0, None))
         self.assertEqual(ledger.pending(2), {"h": 5})

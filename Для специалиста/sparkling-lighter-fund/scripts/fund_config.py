@@ -60,7 +60,10 @@ def credential_fields(path):
 
 
 def credentials(path=ENV):
-    kv = credential_fields(path)
+    return credentials_from_fields(credential_fields(path))
+
+
+def credentials_from_fields(kv):
     if kv is None:
         return None
     return (

@@ -37,6 +37,9 @@ class Checks(f.Trading):
         with patch("feed.connect", return_value=second):
             await asyncio.wait_for(c.start([0], self.root.name, cancel_only=True), 2)
             self.assertFalse(c.trading_ready)
+            self.assertIsNone(c.ledger.db)
+            with self.assertRaises(feed.NotReady):
+                await c.stream.order_book_orders(0)
             self.assertEqual(set(second.subs), set(feed.PRIVATE))
             self.history.assert_not_called()
             with self.assertRaises(feed.NotReady):
@@ -46,6 +49,103 @@ class Checks(f.Trading):
             await c.cancel_order(0, 7)
             self.assertEqual(len(second.commands), 1)
             self.assertEqual(second.commands[0]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_history_unavailable_preserves_cancel(self):
+        second = f.Socket()
+        key, _, error = f.lighter.create_api_key()
+        self.assertIsNone(error)
+        c = second.client = SignerClient(url=API, account_index=ACCOUNT, api_private_keys={SLOT + 1: key})
+        self.addAsyncCleanup(c.close)
+        self.history.side_effect = RuntimeError("no history")
+        with patch("feed.connect", return_value=second):
+            await asyncio.wait_for(c.start([0], self.root.name), 3)
+            self.assertFalse(c.trading_ready)
+            with self.assertRaises(feed.NotReady):
+                c.stream.snapshot()
+            with self.assertRaises(RuntimeError):
+                await c.create_order(**self.order_params())
+            await c.cancel_order(0, 7)
+            self.assertEqual(len(second.commands), 1)
+
+    async def test_changed_receipt_during_marker_delete(self):
+        import threading
+
+        reached, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        resolve = self.c.ledger.resolve
+
+        def delayed(*args):
+            resolve(*args)
+            loop.call_soon_threadsafe(reached.set)
+            if not release.wait(5):
+                raise RuntimeError("Test latch timed out")
+
+        _, resp, _ = await self.c.create_order(**self.order_params())
+        with patch.object(self.c.ledger, "resolve", delayed):
+            self.emit_tx(resp.tx_hash, 0, nonce=7)
+            try:
+                await asyncio.wait_for(reached.wait(), 2)
+                self.emit_tx(resp.tx_hash, 2, nonce=7)
+            finally:
+                release.set()
+            await asyncio.wait_for(self.c._worker, 2)
+        self.assertIn(resp.tx_hash, self.c.unresolved)
+        self.assertFalse(self.c.trading_ready)
+        with self.assertRaises(feed.UnknownOutcome):
+            await self.c.cancel_order(0, 12)
+        self.assertEqual(len(self.ws.commands), 1)
+
+    async def test_cancel_during_marker_delete(self):
+        import threading
+
+        reached, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        resolve = self.c.ledger.resolve
+
+        def delayed(*args):
+            resolve(*args)
+            loop.call_soon_threadsafe(reached.set)
+            if not release.wait(5):
+                raise RuntimeError("Test latch timed out")
+
+        _, resp, _ = await self.c.create_order(**self.order_params())
+        with patch.object(self.c.ledger, "resolve", delayed):
+            self.emit_tx(resp.tx_hash, 0, nonce=7)
+            try:
+                await asyncio.wait_for(reached.wait(), 2)
+                self.c._worker.cancel()
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await self.c._worker
+        self.assertIn(resp.tx_hash, self.c.unresolved)
+        await self.c.close()
+        self.assertIn(resp.tx_hash, self.c.unresolved)
+        ledger = history.Ledger(ACCOUNT, self.root.name)
+        self.addCleanup(ledger.close)
+        ledger.load_pending(SLOT)
+        self.assertIn(resp.tx_hash, ledger.outstanding())
+
+    async def test_expiry_between_sign_and_submit(self):
+        original = self.c.send_tx
+
+        async def expire(**kw):
+            self.c._verified = None
+            return await original(**kw)
+
+        with patch.object(self.c, "send_tx", expire), self.assertRaises(feed.NotReady):
+            await self.c.create_order(**self.order_params())
+        self.assertFalse(self.c._signed)
+        await self.c.cancel_order(0, 14)
+        self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_inactive_cancel_wrong_command(self):
+        async def reject(frame):
+            self.c.stream.reply({"id": json.loads(frame)["data"]["id"], "error": {"code": 21600}})
+
+        with patch.object(self.ws, "send", reject), self.assertRaises(feed.UnknownOutcome):
+            await self.c.create_order(**self.order_params())
+        self.assertEqual(len(self.c.unresolved), 1)
 
     async def test_cancel_only_on_missing_approval(self):
         def expired(path, **kw):
@@ -115,6 +215,12 @@ class Checks(f.Trading):
             self.emit_tx(resp.tx_hash, 2, nonce=8)
             release.set()
             await asyncio.wait_for(self.c._worker, 2)
+        self.http.side_effect = lambda path, **kw: (
+            dict(code=200, hash=resp.tx_hash, status=0, nonce=7)
+            if path.endswith("/tx")
+            else f.fake(path, **kw)
+        )
+        self.assertFalse(await self.c.reconcile_pending(lookup=True))
         try:
             await self.c.cancel_order(0, 22)
         except (feed.UnknownOutcome, feed.NotReady):
@@ -247,6 +353,19 @@ class Checks(f.Trading):
             1,
             "Caller received no ACK and sees no unresolved hash",
         )
+
+        (h,) = self.c.unresolved
+        self.http.side_effect = lambda *a, **k: dict(code=200, nonce=8)
+        self.emit_tx(h, 2, nonce=7)
+        await self.c._worker
+        self.assertFalse(self.c.unresolved)
+        result = await self.c.interrupted_submissions()
+        self.assertEqual(result[h]["outcome"], "executed")
+        self.assertEqual(result[h]["client_order_indexes"], [123])
+        await self.c.close()
+        ledger = history.Ledger(ACCOUNT, self.root.name)
+        self.addCleanup(ledger.close)
+        self.assertEqual(ledger.interruptions(SLOT), result)
 
     async def test_abandoned_signature_then_bad_price(self):
         *_, err = self.c.sign_cancel_order(0, 1, nonce=7, api_key_index=SLOT)

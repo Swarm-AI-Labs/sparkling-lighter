@@ -56,7 +56,6 @@ API_REJECTIONS = frozenset(
         *range(21504, 21509),
         *range(21511, 21517),
         *range(21518, 21522),
-        21600,  # Inactive cancellation, only a correlated API refusal without a hash.
         *range(21700, 21730),
         *range(21733, 21746),
         21747,
@@ -76,9 +75,13 @@ API_REJECTIONS = frozenset(
 )
 
 
-def rejected(result):
+def rejected(result, single_cancel=False):
     code = result.get("code")
-    return type(code) is int and not result.get("tx_hash") and code in API_REJECTIONS
+    return (
+        type(code) is int
+        and not result.get("tx_hash")
+        and (code in API_REJECTIONS or (single_cancel and code == 21600))
+    )
 
 
 class Rejected(RuntimeError):
@@ -359,7 +362,11 @@ class Stream:
                 raise NotReady("Disconnected during recovery")
             buffered, self.buffer = self.buffer, None
             self._tail = await self.ledger.run(
-                self._commit_history, fills + buffered[0], groups + buffered[1], started, group_watermark(groups)
+                self._commit_history,
+                fills + buffered[0],
+                groups + buffered[1],
+                started,
+                group_watermark(groups),
             )
             if reader.done() or getattr(ws, "close_code", None) is not None:
                 raise NotReady("Disconnected during history commit")
@@ -369,8 +376,27 @@ class Stream:
             self.notify()
 
         async def initialize():
-            await prime()
-            await self._write_history()
+            try:
+                await prime()
+                await self._write_history()
+            except Exception as exc:
+                if (
+                    not self.prepare
+                    or self.waiting
+                    or reader.done()
+                    or getattr(ws, "close_code", None) is not None
+                ):
+                    raise
+                # Both private snapshots are authenticated. An unavailable
+                # history must not take away the emergency cancellation path.
+                self.cancel_only = True
+                self.buffer = None
+                self.last_error = f"History unavailable ({type(exc).__name__})"
+                if not self.ready.is_set():
+                    self.generation += 1
+                    self.ready.set()
+                self.notify()
+                await asyncio.Future()  # cancelled when the private reader exits
 
         setup = asyncio.create_task(initialize())
         try:
@@ -421,6 +447,8 @@ class Stream:
                 self.stats.clear()
             merge(self.stats, msg["stats"])
         elif name in ("account_all_trades", "account_aggregated_trades"):
+            if self.cancel_only:
+                return
             records = rows(msg["trades"])
             i = int(name == "account_aggregated_trades")
             if self.buffer is not None:
@@ -498,13 +526,13 @@ class Stream:
                 payload["error"] = True
         if correlated:
             self._last_request = None
-            if self.on_refusal and rejected(payload):
+            if self.on_refusal and rejected(payload, last[2]):
                 self.on_refusal(last[1])
         future = self.pending.get(ident)
         if future and not future.done():
             future.set_result(payload)
 
-    async def rpc(self, command, payload, expected, timeout=10):
+    async def rpc(self, command, payload, expected, timeout=10, *, single_cancel=False):
         self.require()
         socket = self.ws
         ident = uuid.uuid4().hex
@@ -512,7 +540,7 @@ class Stream:
         self.pending[ident] = future
         # The signer serializes RPCs. Retain only the last ID and hashes so a
         # definitive rejection can arrive after caller cancellation.
-        self._last_request = (ident, expected)
+        self._last_request = (ident, expected, single_cancel)
 
         async def submit():
             await socket.send(json.dumps(dict(type=command, data=dict(id=ident, **payload))))
@@ -523,7 +551,7 @@ class Stream:
             code = result.get("code")
             # Only a correlated API business refusal is definitive. Gateway failures,
             # missing codes and contradictory hashes never release a nonce.
-            if rejected(result):
+            if rejected(result, single_cancel):
                 raise Rejected(code)
             if code != 200 or result.get("error") or result.get("tx_hash") != expected:
                 raise UnknownOutcome(f"Unverified acknowledgement (code {code}). Reconcile hashes.")

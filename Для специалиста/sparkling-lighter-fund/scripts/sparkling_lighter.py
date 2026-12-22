@@ -87,15 +87,18 @@ class _WsNonces(OptimisticNonceManager):
             try:
                 yield
             except BaseException:
-                # Restore only this SDK call's one local reservation. A durable send
-                # marker, outstanding signature or updated cursor prevents reuse.
+                # A signature created by this failed SDK call cannot be sent
+                # later. Preserve pre-existing manual signatures. Only roll back
+                # a local reservation if no durable submission is outstanding.
                 if (
                     client.ledger is not None
                     and client.stream.generation == generation
                     and self.nonce.get(api_key) == client._next == before + 1
                     and not client.unresolved
-                    and not any(client._signed[k][1] == before + 1 for k in client._signed.keys() - prior)
                 ):
+                    for k in client._signed.keys() - prior:
+                        if client._signed[k][1] == before + 1:
+                            del client._signed[k]
                     self.nonce[api_key] = before
                 raise
 
@@ -124,10 +127,12 @@ class SignerClient(lighter.SignerClient):
     async def start(self, markets=(), state_dir=None, *, cancel_only=False):
         if self.stream is not None:
             raise RuntimeError("Client already started")
+        self._closed_pending = {}
+        self._settling = {}
         self._reserve = cancel_only
         self.slot = next(iter(self.api_key_dict))
         self._submission_lock = asyncio.Lock()
-        self.ledger = await asyncio.to_thread(Ledger, self.account_index, state_dir)
+        self.ledger = await asyncio.to_thread(Ledger, self.account_index, state_dir, journal_only=cancel_only)
         self._lock_file = (self.ledger.folder / f"{self.account_index}-{self.slot}.lock").open("a")
         fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self._accepted, self._floor = await self.ledger.run(self.ledger.load_pending, self.slot, journal=True)
@@ -166,11 +171,12 @@ class SignerClient(lighter.SignerClient):
             if not self._reserve:
                 try:
                     await self._verify_trading(token)
-                except TradingUnavailable as exc:
+                except (TradingUnavailable, OSError) as exc:
                     self.stream.last_error = str(exc)
-            self.stream.cancel_only = self._verified is None
             if self._verified and set(self.stream.markets) - self._verified[2]:
-                raise ValueError("Invalid perp market")
+                self._verified = None
+                self.stream.last_error = "Invalid perp market"
+            self.stream.cancel_only = self._verified is None
             nonce = await self._read_nonce(token)
             if nonce < self._floor:
                 raise NotReady("Server nonce behind executed transactions")
@@ -248,9 +254,10 @@ class SignerClient(lighter.SignerClient):
                 self.stream.last_error = f"Nonce reconciliation: {type(exc).__name__}"
 
     def _terminal(self, tx, digest, nonce):
+        return self._matches(tx, digest, nonce) and type(tx.get("status")) is int and tx["status"] in (0, 2)
+
+    def _matches(self, tx, digest, nonce):
         if not isinstance(tx, dict) or tx.get("hash") != digest:
-            return False
-        if type(tx.get("status")) is not int or tx["status"] not in (0, 2):
             return False
         for key, value in (
             ("account_index", self.account_index),
@@ -263,11 +270,33 @@ class SignerClient(lighter.SignerClient):
 
     async def _quarantine(self, affected):
         """Move ACKs and their dependent nonces back to the durable lookup queue."""
-        missing = {h: n for h, n in affected.items() if h not in self.unresolved}
+        pending = self.unresolved
+        missing = {h: n for h, n in affected.items() if h not in pending}
         if missing:
             await self._mark(missing, missing.values())
         for h in affected:
             self._accepted.pop(h, None)
+
+    async def _release_checked(self, pending, results, nonce):
+        # Keep correlation on the event loop even after SQLite has deleted
+        # pending but before control resumes here. The resolving table protects
+        # a process restart during the same interval.
+        self._settling = pending
+        released = False
+        try:
+            await self.ledger.run(self.ledger.stage_resolution, self.slot, pending, journal=True)
+            await self._resolve(pending)
+            if not self._wake.is_set() and nonce >= self._floor:
+                await self.ledger.run(self.ledger.complete_resolution, self.slot, results, journal=True)
+                if not self._wake.is_set() and nonce >= self._floor:
+                    released = True
+            return released
+        finally:
+            if not released:
+                missing = {h: n for h, n in pending.items() if h not in self.ledger.outstanding()}
+                if missing:
+                    await self._mark(missing, missing.values())
+            self._settling = {}
 
     async def reconcile_pending(self, *, lookup=False):
         """Check account_tx, optionally querying missing receipts by hash. Never replay."""
@@ -293,16 +322,21 @@ class SignerClient(lighter.SignerClient):
                 refused = bool(pending and self._refused == set(pending))
                 if refused and self._refused.intersection(self.stream.txs):
                     return False
+                results = {}
                 for h, n in pending.items():
                     if refused:
-                        break
+                        results[h] = "rejected"
+                        continue
                     tx = self.stream.txs.get(h)
+                    if tx is not None and not self._matches(tx, h, n):
+                        return False
                     if lookup and not self._terminal(tx, h, n):
                         tx = await asyncio.to_thread(request, "/api/v1/tx", auth=token, by="hash", value=h)
                         if tx.get("code") != 200:
                             return False
                     if not self._terminal(tx, h, n):
                         return False
+                    results[h] = "executed" if tx["status"] == 2 else "failed"
                     if tx["status"] == 2:
                         self._floor = max(self._floor, n + 1)
                 nonce = await self._read_nonce(token)
@@ -330,11 +364,8 @@ class SignerClient(lighter.SignerClient):
             await self.ledger.run(self.ledger.settle, self.slot, (), self._floor, journal=True)
             if self._wake.is_set() or nonce < self._floor:
                 return False
-            if pending:
-                await self._resolve(pending)
-                if self._wake.is_set() or nonce < self._floor:
-                    await self._mark(pending, pending.values())
-                    return False
+            if pending and not await self._release_checked(pending, results, nonce):
+                return False
             self._reset_nonce(nonce)
             self._refresh = False
             return True
@@ -356,7 +387,38 @@ class SignerClient(lighter.SignerClient):
 
     @property
     def unresolved(self):
-        return self.ledger.outstanding()
+        if self.ledger is None:
+            return getattr(self, "_closed_pending", {}).copy()
+        return {**self._settling, **self.ledger.outstanding()}
+
+    async def interrupted_submissions(self):
+        """Hash-indexed outcomes retained across automatic settlement and restart."""
+        return await self.ledger.run(self.ledger.interruptions, self.slot, journal=True)
+
+    async def acknowledge_interruptions(self, hashes):
+        """Forget observed outcomes only. Never releases a pending nonce."""
+        hashes = tuple(hashes)
+        async with self._submission_lock:
+            if set(hashes).intersection(self.unresolved):
+                raise UnknownOutcome("Reconcile pending operations first")
+            await self.ledger.run(self.ledger.forget, self.slot, hashes, journal=True)
+
+    async def _remember_interruption(self, hashes, nonces, kinds, infos):
+        details = {}
+        for h, n, kind, raw in zip(hashes, nonces, kinds, infos):
+            obj = json.loads(raw)
+            rows = obj.get("Orders") or [obj]
+            details[h] = dict(
+                nonce=n,
+                tx_type=kind,
+                client_order_indexes=[row["ClientOrderIndex"] for row in rows if "ClientOrderIndex" in row],
+            )
+        try:
+            await self.ledger.run(self.ledger.remember, self.slot, details, journal=True)
+        except Exception as exc:
+            # The original pending hashes remain durable. A local I/O error
+            # here must never turn an ambiguous submission into a safe retry.
+            self.stream.last_error = f"Interrupted command history: {type(exc).__name__}"
 
     async def acknowledge_reconciled(self, hashes):
         """Operator-only. Call after independent reconciliation, then close and reconnect."""
@@ -368,6 +430,9 @@ class SignerClient(lighter.SignerClient):
         self._signed.clear()
         async with self._submission_lock:
             await self._resolve(hashes)
+            await self.ledger.run(
+                self.ledger.complete_resolution, self.slot, dict.fromkeys(hashes, "manual"), journal=True
+            )
 
     async def close(self):
         if self.stream:
@@ -378,6 +443,7 @@ class SignerClient(lighter.SignerClient):
             await asyncio.gather(worker, return_exceptions=True)
         if self.ledger:
             async with self._submission_lock:
+                self._closed_pending = self.unresolved
                 await self.ledger.run(self.ledger.close)
                 self.ledger = None
         if self._lock_file:
@@ -520,7 +586,9 @@ class SignerClient(lighter.SignerClient):
                 self.stream.require()
                 if self._refresh or self._wake.is_set() or self.stream.generation != generations[0]:
                     raise NotReady("Submission state changed during journal write")
-                if not all(cancels) and (not self._verified or self._verified[1] <= time.time() * 1000):
+                if not all(cancels) and (
+                    self.stream.cancel_only or not self._verified or self._verified[1] <= time.time() * 1000
+                ):
                     raise NotReady("Approval expired during journal write")
             except BaseException:
                 self._reset_nonce(self._next)
@@ -529,7 +597,12 @@ class SignerClient(lighter.SignerClient):
                 raise
             self._signed = {k: v for k, v in self._signed.items() if v[1] > nonces[-1]}
             try:
-                result = await self.stream.rpc(command, payload, hashes if batch else hashes[0])
+                result = await self.stream.rpc(
+                    command,
+                    payload,
+                    hashes if batch else hashes[0],
+                    single_cancel=not batch and cancels[0] and "Index" in payload["tx_info"],
+                )
             except Rejected as exc:
                 if any(h in self.stream.txs for h in hashes):
                     raise UnknownOutcome(
@@ -545,6 +618,10 @@ class SignerClient(lighter.SignerClient):
                     self._refresh = True
                     await self._mark(hashes, nonces)
                     raise UnknownOutcome("Receipt arrived during refusal cleanup") from exc
+                raise
+            except (asyncio.CancelledError, UnknownOutcome) as exc:
+                exc.hashes = tuple(hashes)
+                await self._remember_interruption(hashes, nonces, kinds, infos)
                 raise
             # A cancellation/timeout before this point intentionally leaves the
             # entire batch journalled. account_tx can arrive before or after ACK.
@@ -562,8 +639,10 @@ class SignerClient(lighter.SignerClient):
                 # If the commit won the race the caller still needs the hashes.
                 self._refresh = True
                 await self._quarantine(dict(zip(hashes, nonces)))
+                await self._remember_interruption(hashes, nonces, kinds, infos)
                 raise
             except Exception as exc:
+                await self._remember_interruption(hashes, nonces, kinds, infos)
                 raise UnknownOutcome("Accepted, local confirmation failed. Do not retry.") from exc
             return response
 

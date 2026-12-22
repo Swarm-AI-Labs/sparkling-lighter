@@ -12,7 +12,15 @@ import time
 import urllib.error
 import warnings
 
-from fund_config import API, ENV, credential_fields, credentials, request, valid_until
+from fund_config import (
+    API,
+    ENV,
+    credential_fields,
+    credentials,
+    credentials_from_fields,
+    request,
+    valid_until,
+)
 from history import Ledger
 from sparkling_terms import load, NETWORK, CHAIN_ID, PERPS_FEE_TICKS
 
@@ -210,6 +218,13 @@ def save_pair(index, slot, key, public):
         os.fsync(f.fileno())
 
 
+def saved_public(have):
+    fields = credential_fields(ENV)
+    if not fields or not fields.get("LIGHTER_API_PUBLIC_KEY") or credentials_from_fields(fields) != have:
+        sys.exit("No matching registration pair. Verify the key and slot with Lighter.")
+    return fields["LIGHTER_API_PUBLIC_KEY"]
+
+
 async def register(have=None):
     import lighter
 
@@ -217,10 +232,7 @@ async def register(have=None):
         sys.exit("External credentials missing or unverified. No key created.")
     if have:
         index, slot, key = have
-        fields = credential_fields(ENV)
-        if not fields or not fields.get("LIGHTER_API_PUBLIC_KEY") or credentials(ENV) != have:
-            sys.exit("No saved registration pair. Verify the key and slot with Lighter.")
-        public = fields["LIGHTER_API_PUBLIC_KEY"]
+        public = saved_public(have)
         confirm_empty_slot(index, slot)
         print(f"Resume registration of the saved key for Lighter Core account {index}, slot {slot}.")
     else:
@@ -251,7 +263,7 @@ async def register(have=None):
             confirm_empty_slot(index, slot)
             if not have:
                 save_pair(index, slot, key, public)
-            elif credentials(ENV) != have or credential_fields(ENV).get("LIGHTER_API_PUBLIC_KEY") != public:
+            elif saved_public(have) != public:
                 sys.exit("Saved credentials changed during setup.")
             resp, err = await c.change_api_key(eth_private_key=secret, new_pubkey=public, api_key_index=slot)
             if err or not resp or resp.code != 200:
@@ -260,6 +272,35 @@ async def register(have=None):
         finally:
             await c.close()
     return (index, slot, key), secret
+
+
+def confirm_approval(client, index, slot, nonce, digest):
+    auth, err = client.create_auth_token_with_expiry(api_key_index=slot)
+    if err or not auth:
+        sys.exit("Could not verify the submitted approval. Reconcile this key.")
+
+    def executed():
+        tx = authed("/api/v1/tx", auth, by="hash", value=digest)
+        expected = {"account_index": index, "api_key_index": slot, "nonce": nonce}
+        if (
+            tx.get("code") != 200
+            or tx.get("hash") != digest
+            or any(type(tx.get(k)) is not int or tx[k] != v for k, v in expected.items())
+            or type(tx.get("status")) is not int
+            or tx["status"] not in (1, 2)
+        ):
+            sys.exit("Approval failed or receipt mismatched. Reconcile this key.")
+        return tx["status"] == 2
+
+    def advanced():
+        reply = authed("/api/v1/nextNonce", auth, account_index=index, api_key_index=slot)
+        if reply.get("code") != 200 or type(reply.get("nonce")) is not int:
+            sys.exit("Approval nonce unverified. Reconcile this key.")
+        return reply["nonce"] > nonce
+
+    wait("Approval execution", executed)
+    wait("Approval nonce", advanced)
+    wait("Approval", lambda: approval(account(index), int(time.time() * 1000)) is None)
 
 
 async def main(args=None):
@@ -328,6 +369,10 @@ async def main(args=None):
                         or any(n >= nonce for n in accepted.values())
                     ):
                         sys.exit("Unreconciled trading nonce. Verify this key before setup.")
+                    # Compare using the original timestamp so a longer user prompt
+                    # does not change the proposed one-year expiry.
+                    if approval(account(index), now) != kw:
+                        sys.exit("Approval terms changed during setup. Review the current limits again.")
                     kind, payload, digest, err = c.sign_approve_integrator(
                         eth_private_key=secret,
                         integrator_account_index=INTEGRATOR,
@@ -343,10 +388,7 @@ async def main(args=None):
                     resp = await c.send_tx(tx_type=kind, tx_info=payload)
                     if not resp or resp.code != 200 or resp.tx_hash != digest:
                         sys.exit("Approval unconfirmed. Reconcile this key before retrying.")
-                    wait(
-                        "Approval",
-                        lambda: approval(account(index), int(time.time() * 1000)) is None,
-                    )
+                    confirm_approval(c, index, slot, nonce, digest)
                     ledger.settle(slot, {}, nonce + 1)
                     ledger.resolve([digest])
             secret = None

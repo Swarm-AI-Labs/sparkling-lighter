@@ -115,13 +115,20 @@ class TestTier(unittest.TestCase):
         sdk.SignerClient.return_value = self.client
         self.client.sign_approve_integrator.return_value = (1, "fixture", "digest", None)
         self.client.send_tx = AsyncMock(return_value=Mock(code=200, tx_hash="digest"))
-        self.api.side_effect = [limits("advanced")]
+        receipt = dict(code=200, hash="digest", account_index=INDEX, api_key_index=100, nonce=7, status=2)
+        self.api.side_effect = [
+            limits("advanced"),
+            {**receipt, "status": 1},
+            receipt,
+            dict(code=200, nonce=7),
+            dict(code=200, nonce=8),
+        ]
         self.confirm.side_effect = ["APPROVE"]
         with (
             patch.dict(sys.modules, {"lighter": sdk}),
             patch.object(o, "wallet", return_value=("fixture", INDEX)),
             patch.object(o, "saved", return_value=(INDEX, 100, "test-key")),
-            patch.object(o, "account", side_effect=[{}, self.client_state, self.client_state]),
+            patch.object(o, "account", side_effect=[{}, {}, self.client_state, self.client_state]),
         ):
             asyncio.run(o.main([]))
         self.client.send_tx.assert_awaited_once_with(tx_type=1, tx_info="fixture")
@@ -140,6 +147,53 @@ class TestTier(unittest.TestCase):
             (TEST_ID, TEST_FEE, TEST_FEE, 0, 0),
         )
         self.assertIn("Ready.", self.output.getvalue())
+
+    def test_parallel_limit_increase_blocks_signature(self):
+        changed = dict(
+            approved_integrators=[
+                dict(account_index=TEST_ID, max_spot_taker_fee=10, approval_expiry=4000000000000)
+            ]
+        )
+        self.api.return_value = limits("advanced")
+        self.confirm.return_value = "APPROVE"
+        with (
+            patch("lighter.SignerClient", return_value=self.client),
+            patch.object(o, "wallet", return_value=("fixture", INDEX)),
+            patch.object(o, "saved", return_value=(INDEX, 100, "test-key")),
+            patch.object(o, "account", side_effect=[{}, changed]),
+            self.assertRaisesRegex(SystemExit, "terms changed"),
+        ):
+            asyncio.run(o.main([]))
+        self.client.sign_approve_integrator.assert_not_called()
+        self.client.send_tx.assert_not_called()
+
+    def test_approval_requires_correlated_execution_and_nonce(self):
+        self.client.sign_approve_integrator.return_value = (1, "fixture", "digest", None)
+        self.client.send_tx = AsyncMock(return_value=Mock(code=200, tx_hash="digest"))
+        self.confirm.return_value = "APPROVE"
+        receipt = dict(code=200, hash="digest", account_index=INDEX, api_key_index=100, nonce=7, status=2)
+        for override in (
+            dict(status=0),
+            dict(hash="other"),
+            dict(account_index=INDEX + 1),
+            dict(api_key_index=101),
+            dict(nonce=8),
+            {},
+        ):
+            with self.subTest(override=override):
+                self.api.side_effect = [limits("advanced"), {**receipt, **override}, dict(code=500)]
+                with (
+                    patch("lighter.SignerClient", return_value=self.client),
+                    patch.object(o, "wallet", return_value=("fixture", INDEX)),
+                    patch.object(o, "saved", return_value=(INDEX, 100, "test-key")),
+                    patch.object(o, "account", side_effect=[{}, {}, self.client_state]),
+                    self.assertRaises(SystemExit),
+                ):
+                    asyncio.run(o.main([]))
+                with contextlib.closing(o.Ledger(INDEX, None)) as ledger:
+                    self.assertEqual(ledger.load_pending(100)[1], 0)
+                    self.assertEqual(ledger.pending(100), {"digest": 7})
+                    ledger.resolve(["digest"])
 
     def test_approval_lost_ack_retains_marker(self):
         self.client.sign_approve_integrator.return_value = (1, "fixture", "digest", None)
