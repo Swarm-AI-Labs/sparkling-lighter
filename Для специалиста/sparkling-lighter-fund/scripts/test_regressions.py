@@ -167,11 +167,20 @@ class Checks(f.Trading):
             self.assertEqual(len(second.commands), 1)
 
     async def test_changed_receipt_during_marker_delete(self):
+        await self.check_release_race("resolve")
+
+    async def test_changed_receipt_during_outcome_write(self):
+        await self.check_release_race("complete_resolution")
+
+    async def test_changed_receipt_during_final_commit(self):
+        await self.check_release_race("commit_resolution")
+
+    async def check_release_race(self, method):
         import threading
 
         reached, release = asyncio.Event(), threading.Event()
         loop = asyncio.get_running_loop()
-        resolve = self.c.ledger.resolve
+        resolve = getattr(self.c.ledger, method)
 
         def delayed(*args):
             resolve(*args)
@@ -180,7 +189,7 @@ class Checks(f.Trading):
                 raise RuntimeError("Test latch timed out")
 
         _, resp, _ = await self.c.create_order(**self.order_params())
-        with patch.object(self.c.ledger, "resolve", delayed):
+        with patch.object(self.c.ledger, method, delayed):
             self.emit_tx(resp.tx_hash, 0, nonce=7)
             try:
                 await asyncio.wait_for(reached.wait(), 2)

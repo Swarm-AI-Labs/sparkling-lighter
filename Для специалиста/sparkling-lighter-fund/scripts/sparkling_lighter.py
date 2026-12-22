@@ -305,15 +305,14 @@ class SignerClient(lighter.SignerClient):
             if not changed():
                 await self.ledger.run(self.ledger.complete_resolution, self.slot, results, journal=True)
                 if not changed():
-                    # Linearization point. Keep the durable recovery rows until
-                    # after this event-loop decision, including across crashes.
-                    self._settling = {}
+                    # Keep correlating updates through the final disk write.
                     await self.ledger.run(
                         self.ledger.commit_resolution, self.slot, tuple(pending), journal=True
                     )
-                    for h in pending:
-                        self._conflicts.pop(h, None)
-                    released = True
+                    if not changed():
+                        for h in pending:
+                            self._conflicts.pop(h, None)
+                        released = True
             return released
         finally:
             if not released:
