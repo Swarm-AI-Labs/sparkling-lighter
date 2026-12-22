@@ -9,7 +9,7 @@ from pathlib import Path
 
 from sparkling_terms import API, NETWORK
 
-UA = {"user-agent": "sparkling-lighter-fund/1.8.0"}
+UA = {"user-agent": "sparkling-lighter-fund/1.8.1"}
 ENV = Path(
     os.environ.get("SPARKLING_FUND_ENV") or f"~/.config/sparkling-lighter-fund/{NETWORK}.env"
 ).expanduser()
@@ -20,6 +20,15 @@ if not ENV.is_absolute():
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
+
+
+def quota_count(value):
+    """Lighter may serialize a remaining volume count as a decimal string."""
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and 1 <= len(value) <= 20 and value.isascii() and value.isdecimal():
+        return int(value)
+    return None
 
 
 def request(path, auth=None, form=None, **params):

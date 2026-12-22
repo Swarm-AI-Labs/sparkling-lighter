@@ -2,13 +2,19 @@
 
 import asyncio
 import sys
+import market_data
 import tempfile
 from feed import Stream
 from history import Ledger
 from fund_config import request
 
 
-def public_market():
+def public_market(mode="auto"):
+    if market_data.enabled(mode):
+        try:
+            return market_data.eth_market()
+        except Exception:
+            pass
     reply = request("/api/v1/orderBooks")
     if reply.get("code") != 200:
         raise RuntimeError("Market discovery unavailable")
@@ -25,7 +31,7 @@ async def watch(account, market=None):
     print("Public market", market)
     with tempfile.TemporaryDirectory() as root:
         ledger = await asyncio.to_thread(Ledger, account, root)
-        stream = Stream(account, ledger, [market], history=False)
+        stream = Stream(account, ledger, [market], history=False, builder=True)
         try:
             await stream.start(25)
             snapshot = stream.snapshot()
@@ -41,6 +47,7 @@ async def watch(account, market=None):
             book = await stream.order_book_orders(market, 1)
             if not (book.bids and book.asks):
                 raise RuntimeError("Empty depth")
+            print("Book source:", stream.book_sources[market])
             print("WS book updated. No order sent.")
         finally:
             await stream.close()

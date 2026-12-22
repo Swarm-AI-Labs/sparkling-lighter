@@ -42,9 +42,9 @@ This opens one public connection, subscribes to four channels on Mainnet or thre
 3. Persist reconciled state and its checkpoint together. On gaps, queue overflow or disconnect, mark the view stale. Gate new risk-increasing decisions using that data until reconciliation succeeds. Keep the cancellation path available.
 4. Handle ping/pong, shutdown and close code 1012. Stagger resubscriptions with jitter. Deduplicate overlapping streams during a handover. On a gap repeat snapshot and history recovery. Distinguish an idle market from a broken connection using heartbeats.
 
-## 4. Decide whether to add a Builder gateway
+## 4. Check the market data source
 
-Use it only for residual read demand, such as startup, history and gap recovery. Confirm eligibility and allowed use with the exchange. Keep a least-privilege read token on the server and authenticate each upstream request. Enforce client authorization, account scope, fixed upstream, allowlisted GET routes and parameters, bounded pages and per-client plus shared rolling limits across replicas. Isolate caches by tenant and query, coalesce duplicate reads, strip secrets from logs and reject arbitrary upstream URLs, transaction calls and forwarded credentials.
+On Mainnet, `connect(markets=[market])` requests public depth from Sparkling. The server authenticates its upstream WebSocket upgrade with its read-only Builder token. Check `client.stream.book_sources[market]` for `sparkling` or `direct`. Until the service is available the client falls back to Lighter. On stale, disconnected or discontinuous data, discard the book and wait for a fresh direct snapshot. Never replay a trading command. See [integration](integration.md) for mode selection and recovery. Account data, history recovery and orders always use the client's direct Lighter connection.
 
 ## 5. Verify the change
 

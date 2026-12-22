@@ -18,6 +18,7 @@ from fund_config import (
     credential_fields,
     credentials,
     credentials_from_fields,
+    quota_count,
     request,
     valid_until,
 )
@@ -178,8 +179,8 @@ def fee_eligible(tier):
 
 def show_tier(index, info):
     print(f"Lighter Core account {index} | tier {info.get('user_tier_name') or info['user_tier']}")
-    quota = info.get("volume_quota_remaining")
-    if type(quota) is int and quota >= 0:
+    quota = quota_count(info.get("volume_quota_remaining"))
+    if quota is not None:
         print(f"Lighter volume quota remaining: {quota}")
     maker, taker = (info.get(f"current_{side}_fee_tick") for side in ("maker", "taker"))
     if type(maker) is int and type(taker) is int:

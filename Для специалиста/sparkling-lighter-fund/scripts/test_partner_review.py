@@ -156,6 +156,29 @@ class Connection(f.Trading):
         await client.create_order(**self.order_params())
         self.assertEqual(len(ws.commands), 1)
 
+    async def test_cancel_during_depth_recovery(self):
+        self.c.stream.books[0] = feed.Book()
+        self.assertFalse(self.c.trading_ready)
+        with self.assertRaises(feed.NotReady):
+            await self.c.create_order(**self.order_params())
+        await self.c.cancel_order(0, 1)
+        self.assertEqual(len(self.ws.commands), 1)
+        self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_depth_switch_during_journal_write(self):
+        mark = self.c._mark
+
+        async def change(*args):
+            await mark(*args)
+            self.c.stream.book_epoch += 1
+
+        with patch.object(self.c, "_mark", change), self.assertRaises(feed.NotReady):
+            await self.c.create_order(**self.order_params())
+        self.assertFalse(self.c.unresolved)
+        self.assertFalse(self.ws.commands)
+        await self.c.cancel_order(0, 1)
+        self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 7)
+
     async def test_venue_counters_are_observations(self):
         client = self.c
 
@@ -167,7 +190,7 @@ class Connection(f.Trading):
                     id=ident,
                     remaining_send_tx=4999,
                     remaining_cancel_tx=4999,
-                    data=dict(code=200, tx_hash=digest, volume_quota_remaining=1017),
+                    data=dict(code=200, tx_hash=digest, volume_quota_remaining="1017"),
                 )
             )
 

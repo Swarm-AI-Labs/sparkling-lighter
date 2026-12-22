@@ -2,6 +2,8 @@
 
 import asyncio
 import copy
+import market_data
+from fund_config import quota_count
 import json
 import logging
 import random
@@ -152,7 +154,11 @@ class Book:
 
 
 class Stream:
-    def __init__(self, account, ledger, markets=(), prepare=None, history=True):
+    def __init__(self, account, ledger, markets=(), prepare=None, history=True, *, builder=False):
+        self.builder = builder and NETWORK == "mainnet"
+        self.book_sources = {}
+        self.book_epoch = 0
+        self.books = {}
         self.account, self.ledger, self.prepare = account, ledger, prepare
         self.markets, self.history = tuple(dict.fromkeys(markets)), history
         self.channels = {f"{name}:{account}" for name in PUBLIC + (PRIVATE if prepare else ())}
@@ -215,10 +221,16 @@ class Stream:
         self.require()
         return self.revision
 
+    @property
+    def books_ready(self):
+        return all(book.nonce is not None for book in self.books.values())
+
     async def order_book_orders(self, market_index, limit=100, **kw):
         self.require()
         if self.cancel_only or market_index not in self.books:
             raise NotReady("Subscribe to this order book at connect()")
+        if self.books[market_index].nonce is None:
+            raise NotReady("Waiting for new depth snapshot")
         return self.books[market_index].depth(limit)
 
     async def start(self, timeout=60):
@@ -339,6 +351,29 @@ class Stream:
             self._history_retry_at = time.monotonic() + self._retry_delay
             raise
 
+    async def _public_book(self, ws, market):
+        channel = f"order_book:{market}"
+
+        def consume(data):
+            self.book_sources[market] = "sparkling"
+            self.apply(dict(type=("subscribed/" if data["snapshot"] else "update/") + "order_book",
+                            channel=channel, order_book=data))
+
+        try:
+            await market_data.read_book(market, consume)
+        except Exception as exc:
+            # No request or peer-provided text in diagnostics.
+            logging.getLogger(__name__).info("Public book fallback (%s)", type(exc).__name__)
+        # Reset before yielding. The trading socket and its pending RPCs stay intact.
+        self.book_epoch += 1
+        self.books[market] = Book()
+        self.book_sources[market] = "recovering"
+        self.waiting.add(channel)
+        self.subscribed.clear()
+        self.notify()
+        await ws.send(json.dumps(dict(type="subscribe", channel=f"order_book/{market}")))
+        await asyncio.Future()
+
     async def session(self, ws, token):
         self._history_queue = asyncio.Queue(maxsize=256)
         self._history_dirty = False
@@ -354,6 +389,7 @@ class Stream:
         self.waiting = set(self.channels)
         self.state, self.stats, self.orders, self.txs = {}, {}, {}, {}
         self.books = {m: Book() for m in self.markets}
+        self.book_sources = {m: "connecting" for m in self.markets}
         self.buffer = ([], [])
         self.subscribed = asyncio.Event()
         hello = json.loads(await asyncio.wait_for(ws.recv(), 10))
@@ -362,9 +398,15 @@ class Stream:
         started = int(time.time() * 1000)
         reader = asyncio.create_task(self.receive(ws))
 
+        book_tasks = []
+        if self.builder and not self.cancel_only:
+            book_tasks = [asyncio.create_task(self._public_book(ws, m)) for m in self.markets]
+
         async def prime():
             for channel in sorted(self.channels):
                 name, index = channel.split(":")
+                if name == "order_book" and book_tasks:
+                    continue
                 message = dict(type="subscribe", channel=f"{name}/{index}")
                 if name in PRIVATE:
                     message["auth"] = token
@@ -443,17 +485,16 @@ class Stream:
             await asyncio.Future()  # cancelled when the private reader exits
 
         setup = asyncio.create_task(initialize())
+        tasks = [reader, setup, *book_tasks]
         try:
-            await asyncio.wait((reader, setup), return_when=asyncio.FIRST_COMPLETED)
-            if reader.done():
-                await reader
-            await setup
-            await reader
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                await task
         finally:
             self.invalidate()
-            reader.cancel()
-            setup.cancel()
-            await asyncio.gather(reader, setup, return_exceptions=True)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def receive(self, ws):
         try:
@@ -465,6 +506,13 @@ class Stream:
                 elif kind == "shutdown":
                     raise NotReady("Server restart")
                 elif kind.startswith(("update/", "subscribed/")):
+                    if kind.endswith("/order_book"):
+                        market = int(msg["channel"].split(":")[1])
+                        source = self.book_sources.get(market)
+                        if source == "sparkling" or (source == "connecting" and self.builder):
+                            continue
+                        if kind == "subscribed/order_book":
+                            self.book_sources[market] = "direct"
                     self.apply(msg)
                 elif kind != "pong":
                     self.reply(msg)
@@ -568,6 +616,8 @@ class Stream:
             # Do not infer a maximum or grant permission to trade from a counter.
             for field in ("remaining_send_tx", "remaining_cancel_tx", "volume_quota_remaining"):
                 readings = [p[field] for p in parts if field in p]
+                if field == "volume_quota_remaining":
+                    readings = [quota_count(v) for v in readings]
                 if readings and all(type(v) is int and v >= 0 and v == readings[0] for v in readings):
                     payload[field] = readings[0]
                 else:

@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+from market_data import enabled as use_builder
 from contextlib import asynccontextmanager
 from sparkling_terms import CHAIN_ID, NETWORK
 from lighter.nonce_manager import OptimisticNonceManager
@@ -132,7 +133,8 @@ class SignerClient(lighter.SignerClient):
     ledger = None
     _lock_file = None
 
-    async def start(self, markets=(), state_dir=None, *, cancel_only=False):
+    async def start(self, markets=(), state_dir=None, *, cancel_only=False, market_data="direct"):
+        builder = use_builder(market_data) and not cancel_only
         if self.stream is not None:
             raise RuntimeError("Client already started")
         self._closed_pending = {}
@@ -147,7 +149,7 @@ class SignerClient(lighter.SignerClient):
         self._conflicts = self.ledger.conflicts.copy()
         self._next = max(self._floor, max(self._accepted.values(), default=-1) + 1)
         self._signed = {}
-        self.stream = Stream(self.account_index, self.ledger, markets, prepare=self._prepare)
+        self.stream = Stream(self.account_index, self.ledger, markets, prepare=self._prepare, builder=builder)
         self._refresh = False
         # The stream exposes only the most recent receipt. Keep failures until
         # all affected ACKs are durably quarantined, independent of that cache.
@@ -470,6 +472,7 @@ class SignerClient(lighter.SignerClient):
         return bool(
             self.stream
             and self.stream.ready.is_set()
+            and self.stream.books_ready
             and not self.stream.cancel_only
             and self._verified
             and self._verified[1] > time.time() * 1000
@@ -606,6 +609,8 @@ class SignerClient(lighter.SignerClient):
             self.stream.require()
             if self._blocked():
                 raise UnknownOutcome("Reconcile pending transactions before trading")
+        if self.stream and not self.stream.books_ready:
+            raise NotReady("Waiting for new depth snapshot")
         if not self._verified or (self.stream and self.stream.cancel_only):
             raise RuntimeError("Start a verified connection before signing.")
         index, expiry, allowed = self._verified
@@ -667,7 +672,7 @@ class SignerClient(lighter.SignerClient):
                     raise ValueError("Missing Sparkling attributes")
             if len(self._signed) >= 500:
                 raise RuntimeError("Too many unsent signatures")
-            self._signed[(kind, payload)] = (digest, int(data["Nonce"]), cancel, self.stream.generation)
+            self._signed[(kind, payload)] = (digest, int(data["Nonce"]), cancel, self.stream.generation, self.stream.book_epoch)
         return result
 
     async def send_tx(self, tx_type, tx_info):
@@ -689,11 +694,17 @@ class SignerClient(lighter.SignerClient):
             if any(k not in self._signed for k in keys):
                 raise ValueError("Expected unsent transactions signed by this client")
             records = [self._signed[k] for k in keys]
-            hashes, nonces, cancels, generations = map(list, zip(*records))
+            hashes, nonces, cancels, generations, epochs = map(list, zip(*records))
             if any(g != self.stream.generation for g in generations):
                 raise NotReady("Stale signatures")
+            def stale_depth():
+                return not self.stream.books_ready or any(
+                    not cancel and epoch != self.stream.book_epoch for cancel, epoch in zip(cancels, epochs)
+                )
+
             if not all(cancels) and (
                 self.stream.cancel_only
+                or stale_depth()
                 or not self._verified
                 or self._verified[0] != self.account_index
                 or self._verified[1] <= time.time() * 1000
@@ -717,9 +728,9 @@ class SignerClient(lighter.SignerClient):
                 if self._refresh or self._wake.is_set() or self.stream.generation != generations[0]:
                     raise NotReady("Submission state changed during journal write")
                 if not all(cancels) and (
-                    self.stream.cancel_only or not self._verified or self._verified[1] <= time.time() * 1000
+                    self.stream.cancel_only or stale_depth() or not self._verified or self._verified[1] <= time.time() * 1000
                 ):
-                    raise NotReady("Approval expired during journal write")
+                    raise NotReady("Approval or market data changed during journal write")
             except BaseException as failure:
                 self._reset_nonce(self._next)
                 self._unsent.update(set(hashes).intersection(self.unresolved))
@@ -791,7 +802,7 @@ class SignerClient(lighter.SignerClient):
             return response
 
 
-async def connect(env_file=ENV, *, markets=(), state_dir=None, cancel_only=False):
+async def connect(env_file=ENV, *, markets=(), state_dir=None, cancel_only=False, market_data="auto"):
     """Return a verified signer. Reuse it across orders and close it on shutdown."""
     saved = credentials(env_file)
     if not saved:
@@ -799,7 +810,7 @@ async def connect(env_file=ENV, *, markets=(), state_dir=None, cancel_only=False
     index, slot, key = saved
     client = SignerClient(url=API, account_index=index, api_private_keys={slot: key})
     try:
-        await client.start(markets, state_dir, cancel_only=cancel_only)
+        await client.start(markets, state_dir, cancel_only=cancel_only, market_data=market_data)
     except BaseException:
         await client.close()
         raise
