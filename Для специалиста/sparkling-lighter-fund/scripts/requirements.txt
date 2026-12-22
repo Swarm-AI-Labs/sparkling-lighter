@@ -1,0 +1,2 @@
+lighter-sdk @ git+https://github.com/elliottech/lighter-python.git@38a34672e7cb43c67d807ece25f125fda2dfdecf
+websockets>=14.2,<17

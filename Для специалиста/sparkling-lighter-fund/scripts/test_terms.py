@@ -1,0 +1,60 @@
+"""Tests for the external, non-secret terms file. No network calls."""
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from sparkling_terms import Terms, TermsError, read_terms, location
+from fund_config import valid_until
+
+
+class ExternalTerms(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.file = Path(tmp.name) / "terms.json"
+        self.sample = Terms(98765, 17)
+
+    def test_external_file(self):
+        self.file.write_text(json.dumps(self.sample._asdict()))
+        with patch.dict(os.environ, SPARKLING_CONFIG=str(self.file)):
+            self.assertEqual(read_terms(location()), self.sample)
+        with patch.dict(os.environ, SPARKLING_CONFIG="relative.json"):
+            with self.assertRaises(TermsError):
+                location()
+
+    def test_no_fallback(self):
+        with self.assertRaises(TermsError):
+            read_terms(self.file)
+        for text in ('{}', 'null', '[1]', '{', '{"integrator_account_index":1,"perps_fee_ticks":8,"perps_fee_ticks":7}'):
+            self.file.write_text(text)
+            with self.assertRaises(TermsError):
+                read_terms(self.file)
+
+    def test_invalid_values_and_unknown_keys(self):
+        for key in Terms._fields:
+            for value in (True, 1.5, None, "8", 0, -1, 2**64):
+                self.file.write_text(json.dumps({**self.sample._asdict(), key:value}))
+                with self.assertRaises(TermsError):
+                    read_terms(self.file)
+        self.file.write_text(json.dumps({**self.sample._asdict(), "extra":"value"}))
+        with self.assertRaises(TermsError):
+            read_terms(self.file)
+
+    def test_unsafe_path(self):
+        self.file.write_text(json.dumps(self.sample._asdict()))
+        link = self.file.with_suffix(".link")
+        link.symlink_to(self.file)
+        with self.assertRaises(TermsError):
+            read_terms(link)
+        self.file.chmod(0o666)
+        with self.assertRaises(TermsError):
+            read_terms(self.file)
+
+    def test_account_and_both_limits(self):
+        i, fee = self.sample
+        row = dict(account_index=i, approval_expiry=20, max_perps_taker_fee=fee, max_perps_maker_fee=fee)
+        for change in ({}, {"account_index":i+1}, {"max_perps_maker_fee":fee-1}, {"max_perps_taker_fee":fee-1}):
+            state = {"approved_integrators": [{**row, **change}]}
+            self.assertEqual(valid_until(state, 10, self.sample), 0 if change else 20)

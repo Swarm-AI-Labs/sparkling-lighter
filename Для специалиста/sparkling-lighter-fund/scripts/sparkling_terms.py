@@ -1,0 +1,71 @@
+"""Non-secret trading terms, loaded once per process. Never read credentials here."""
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+from typing import NamedTuple
+
+
+class TermsError(ValueError):
+    pass
+
+
+class Terms(NamedTuple):
+    integrator_account_index: int
+    perps_fee_ticks: int
+
+
+def location():
+    if "SPARKLING_CONFIG" in os.environ:
+        path = Path(os.environ["SPARKLING_CONFIG"])
+        if not path.is_absolute():
+            raise TermsError("SPARKLING_CONFIG должен содержать абсолютный путь к JSON.")
+        return path
+    # .../Sparkling Connect/{App.app/Contents/MacOS,Для специалиста/kit/scripts}
+    source = sys.executable if getattr(sys, "frozen", False) else __file__
+    return Path(source).resolve().parents[3] / "sparkling.json"
+
+
+def unique_fields(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise TermsError("В sparkling.json повторяется поле.")
+    return dict(pairs)
+
+
+def read_terms(path):
+    try:
+        # Refuse symlinks, pipes, writable shared files and non-regular files.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as file:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022 or st.st_size > 4096:
+                raise TermsError("Нужен обычный файл sparkling.json без записи для группы и остальных.")
+            raw = file.read(4097)
+        if len(raw) > 4096:
+            raise TermsError("Слишком большой файл sparkling.json.")
+        values = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+    except OSError:
+        raise TermsError("Нет доступа к sparkling.json. Поместите его рядом с Sparkling Connect.app.") from None
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        raise TermsError("Неверный формат sparkling.json.") from None
+    if type(values) is not dict or set(values) != set(Terms._fields):
+        raise TermsError("Нужны только поля integrator_account_index и perps_fee_ticks.")
+    terms = Terms(**values)
+    if type(terms.integrator_account_index) is not int or not 0 < terms.integrator_account_index < 2**48:
+        raise TermsError("Неверный номер интегратора.")
+    if type(terms.perps_fee_ticks) is not int or not 0 < terms.perps_fee_ticks < 10**6:
+        raise TermsError("Нужна положительная целая ставка в тиках меньше 100%.")
+    return terms
+
+
+def load():
+    return read_terms(location())
+
+
+if __name__ == "__main__":
+    try:
+        index, fee = load()
+    except TermsError as error:
+        sys.exit(str(error))
+    print(f"Sparkling {index} · maker/taker {fee} ticks · {fee/100:g} bp · {fee/10000:g}%")

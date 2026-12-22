@@ -1,0 +1,329 @@
+"""Fund SDK adapter for Lighter Core perps. Call await connect() inside the event loop."""
+
+import asyncio
+from contextlib import asynccontextmanager
+from lighter.nonce_manager import OptimisticNonceManager
+import time
+import json
+import fcntl
+from pathlib import Path
+from feed import Stream, NotReady, UnknownOutcome
+from history import Ledger
+from lighter.models.resp_send_tx import RespSendTx
+from lighter.models.resp_send_tx_batch import RespSendTxBatch
+
+import lighter
+
+from fund_config import API, ENV, credentials, request, valid_until
+from onboard import is_plus, TERMS, INTEGRATOR, INTEGRATOR_FEE
+
+OURS = dict(
+    integrator_account_index=INTEGRATOR,
+    integrator_taker_fee=INTEGRATOR_FEE,
+    integrator_maker_fee=INTEGRATOR_FEE,
+)
+
+
+def _verify(index, token):
+    info = request("/api/v1/accountLimits", auth=token, account_index=index)
+    if info.get("code") != 200 or not is_plus(info.get("user_tier") or ""):
+        raise RuntimeError("Plus unconfirmed. Stop and check setup.")
+    result = request("/api/v1/account", auth=token, by="index", value=index)
+    if (
+        result.get("code") != 200
+        or not result.get("accounts")
+        or int(result["accounts"][0]["index"]) != index
+    ):
+        raise RuntimeError("Account unconfirmed.")
+    expiry = valid_until(result["accounts"][0], int(time.time() * 1000), TERMS)
+    if not expiry:
+        raise RuntimeError("Sparkling approval insufficient. Run setup in Terminal.")
+    books = request("/api/v1/orderBooks", auth=token)
+    markets = frozenset(
+        int(row["market_id"])
+        for row in books.get("order_books", [])
+        if row["market_type"] == "perp" and row["status"] == "active"
+    )
+    if books.get("code") != 200 or not markets:
+        raise RuntimeError("No verified perp markets.")
+    return expiry, markets
+
+
+class _WsNonces(OptimisticNonceManager):
+    """The pinned SDK reserves the nonce before validation but only rolls back returned errors."""
+
+    def __init__(self, client):
+        super().__init__(client.account_index, client.api_client, [client.slot])
+        self.client = client
+
+    @asynccontextmanager
+    async def lock(self, api_key):
+        async with super().lock(api_key):
+            client = self.client
+            client.stream.require()
+            if client.unresolved:
+                raise UnknownOutcome("Reconcile pending transactions before using this key")
+            before = self.nonce[api_key]
+            generation = client.stream.generation
+            try:
+                yield
+            except BaseException:
+                # Restore only this SDK call's one local reservation. A durable send
+                # marker, outstanding signature or updated cursor prevents reuse.
+                if (
+                    client.ledger is not None
+                    and client.stream.generation == generation
+                    and self.nonce.get(api_key) == client._next == before + 1
+                    and not client.unresolved
+                    and not any(item[1] == before + 1 for item in client._signed.values())
+                ):
+                    self.nonce[api_key] = before
+                raise
+
+
+class SignerClient(lighter.SignerClient):
+    _verified = None
+    stream = None
+    ledger = None
+    _lock_file = None
+
+    async def start(self, markets=(), state_dir=None):
+        if self.stream is not None:
+            raise RuntimeError("Client already started")
+        self.slot = next(iter(self.api_key_dict))
+        root = Path(state_dir or "~/.local/state/sparkling-lighter-fund").expanduser()
+        self.ledger = Ledger(self.account_index, root)
+        self._lock_file = (root / f"{self.account_index}-{self.slot}.lock").open("a")
+        fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self._signed = {}
+        self._submission_lock = asyncio.Lock()
+        self.stream = Stream(self.account_index, self.ledger, markets, prepare=self._prepare)
+        self.order_api = self.stream
+        self.nonce_manager = _WsNonces(self)
+        try:
+            await self.stream.start()
+        except asyncio.TimeoutError:
+            raise NotReady(
+                f"WebSocket startup timed out ({self.stream.last_error or 'snapshots pending'})"
+            ) from None
+
+    async def _prepare(self):
+        async with self._submission_lock:
+            self._signed.clear()
+            token = await self.verify()
+            if set(self.stream.markets) - self._verified[2]:
+                raise ValueError("Invalid perp market")
+            result = await asyncio.to_thread(
+                request,
+                "/api/v1/nextNonce",
+                auth=token,
+                account_index=self.account_index,
+                api_key_index=self.slot,
+            )
+            if result.get("code") != 200 or type(result.get("nonce")) is not int:
+                raise RuntimeError("Cannot verify nonce")
+            if hasattr(self, "_next") and result["nonce"] < self._next and not self.unresolved:
+                raise NotReady("Server nonce behind acknowledged submissions")
+            self._next = result["nonce"]
+            self.nonce_manager.nonce[self.slot] = self._next - 1
+            return token
+
+    @property
+    def unresolved(self):
+        return self.ledger.pending(self.slot)
+
+    def acknowledge_reconciled(self, hashes):
+        """Operator-only. Call after independent reconciliation, then close and reconnect."""
+        if not hashes or set(hashes) != set(self.unresolved):
+            raise ValueError("Specify every reconciled hash for this slot")
+        if self._submission_lock.locked():
+            raise RuntimeError("Wait for in-flight transactions to finish")
+        self._verified = None
+        self._signed.clear()
+        self.ledger.resolve(hashes)
+
+    async def close(self):
+        if self.stream:
+            await self.stream.close()
+        if self.ledger:
+            self.ledger.db.close()
+            self.ledger = None
+        if self._lock_file:
+            self._lock_file.close()
+            self._lock_file = None
+        await super().close()
+
+    async def verify(self):
+        """Check startup conditions without sending any order. Keep cancellations independent."""
+        self._verified = None
+        if self.url != API or self.chain_id != 304 or len(self.api_key_dict) != 1:
+            raise RuntimeError("Use one Lighter Core mainnet trading key.")
+        slot = next(iter(self.api_key_dict))
+        token, err = self.create_auth_token_with_expiry(api_key_index=slot)
+        if err or not token:
+            raise RuntimeError("Trading key authentication failed.")
+        index = self.account_index
+        expiry, markets = await asyncio.to_thread(_verify, index, token)
+        self._verified = (index, expiry, markets)
+        return token
+
+    def _fields(self, markets, kw):
+        if self.stream:
+            self.stream.require()
+            if self.unresolved:
+                raise UnknownOutcome("Reconcile pending transactions before trading")
+        if not self._verified:
+            raise RuntimeError("Start a verified connection before signing.")
+        index, expiry, allowed = self._verified
+        if index != self.account_index or expiry <= time.time() * 1000:
+            raise RuntimeError("Account changed or approval expired. Verify again.")
+        if not markets or any(m not in allowed for m in markets):
+            raise ValueError("Only verified active perpetual markets are supported.")
+        for field, value in OURS.items():
+            if kw.get(field, 0) not in (0, value):
+                raise ValueError("Conflicting integrator or fee. No order signed.")
+        return {**kw, **OURS}
+
+    def sign_create_order(self, market_index, *args, **kw):
+        return self._track(
+            super().sign_create_order(market_index, *args, **self._fields([market_index], kw))
+        )
+
+    def sign_modify_order(self, market_index, *args, **kw):
+        return self._track(
+            super().sign_modify_order(market_index, *args, **self._fields([market_index], kw))
+        )
+
+    def sign_create_grouped_orders(
+        self,
+        grouping_type,
+        orders,
+        integrator_account_index=0,
+        integrator_taker_fee=0,
+        integrator_maker_fee=0,
+        *args,
+        **kw,
+    ):
+        orders = list(orders)
+        fields = self._fields(
+            [o.MarketIndex for o in orders],
+            dict(
+                integrator_account_index=integrator_account_index,
+                integrator_taker_fee=integrator_taker_fee,
+                integrator_maker_fee=integrator_maker_fee,
+            ),
+        )
+        return self._track(
+            super().sign_create_grouped_orders(
+                grouping_type,
+                orders,
+                fields["integrator_account_index"],
+                fields["integrator_taker_fee"],
+                fields["integrator_maker_fee"],
+                *args,
+                **kw,
+            )
+        )
+
+    def sign_cancel_order(self, *args, **kw):
+        return self._track(super().sign_cancel_order(*args, **kw), cancel=True)
+
+    def sign_cancel_all_orders(self, *args, **kw):
+        return self._track(super().sign_cancel_all_orders(*args, **kw), cancel=True)
+
+    def _track(self, result, cancel=False):
+        kind, payload, digest, error = result
+        if not error and self.stream:
+            self.stream.require()
+            data = json.loads(payload)
+            if data["AccountIndex"] != self.account_index or data["ApiKeyIndex"] != self.slot:
+                raise ValueError("Wrong account or key slot")
+            if not cancel:
+                a = data.get("L2TxAttributes", {})
+                if (a.get("1"), a.get("2"), a.get("3")) != (INTEGRATOR, INTEGRATOR_FEE, INTEGRATOR_FEE):
+                    raise ValueError("Missing Sparkling attributes")
+            if len(self._signed) >= 500:
+                raise RuntimeError("Too many unsent signatures")
+            self._signed[(kind, payload)] = (digest, int(data["Nonce"]), cancel, self.stream.generation)
+        return result
+
+    async def send_tx(self, tx_type, tx_info):
+        return await self._submit([tx_type], [tx_info], False)
+
+    async def send_tx_batch(self, tx_types, tx_infos):
+        return await self._submit(list(tx_types), list(tx_infos), True)
+
+    async def _submit(self, kinds, infos, batch):
+        if not self.stream:
+            raise NotReady("Use await connect() before trading")
+        if not 1 <= len(kinds) <= 50 or len(infos) != len(kinds):
+            raise ValueError("Invalid transaction count")
+        async with self._submission_lock:
+            self.stream.require()
+            if self.unresolved:
+                raise UnknownOutcome("Resolve earlier submission before using this key")
+            keys = list(zip(kinds, infos))
+            if any(k not in self._signed for k in keys):
+                raise ValueError("Expected unsent transactions signed by this client")
+            records = [self._signed[k] for k in keys]
+            hashes, nonces, cancels, generations = map(list, zip(*records))
+            if any(g != self.stream.generation for g in generations):
+                raise NotReady("Stale signatures")
+            if not all(cancels) and (
+                not self._verified
+                or self._verified[0] != self.account_index
+                or self._verified[1] <= time.time() * 1000
+            ):
+                raise NotReady("Verify the account before submission")
+            if nonces != list(range(self._next, self._next + len(keys))):
+                raise NotReady("Nonce mismatch. Reconcile this key before trading.")
+            if batch:
+                command, payload = (
+                    "jsonapi/sendtxbatch",
+                    dict(tx_types=json.dumps(kinds), tx_infos=json.dumps(infos)),
+                )
+            else:
+                command, payload = "jsonapi/sendtx", dict(tx_type=kinds[0], tx_info=json.loads(infos[0]))
+            self.ledger.mark(hashes, self.slot, nonces)
+            for k in keys:
+                del self._signed[k]
+            result = await self.stream.rpc(command, payload, hashes if batch else hashes[0])
+            self._next += len(keys)
+            self.nonce_manager.nonce[self.slot] = max(self._next - 1, self.nonce_manager.nonce[self.slot])
+            response = (RespSendTxBatch if batch else RespSendTx).from_dict(result)
+            self.ledger.resolve(hashes)
+            return response
+
+
+async def connect(env_file=ENV, *, markets=(), state_dir=None):
+    """Return a verified signer. Reuse it across orders and close it on shutdown."""
+    saved = credentials(env_file)
+    if not saved:
+        raise RuntimeError("Run setup.sh first.")
+    index, slot, key = saved
+    client = SignerClient(url=API, account_index=index, api_private_keys={slot: key})
+    try:
+        await client.start(markets, state_dir)
+    except BaseException:
+        await client.close()
+        raise
+    return client
+
+
+async def _check():
+    client = await connect()
+    try:
+        if client.unresolved:
+            raise UnknownOutcome("Outstanding transactions")
+        print(
+            f"Verified | WebSocket ready | account {client.account_index} | Plus | Sparkling {INTEGRATOR} | maker/taker {INTEGRATOR_FEE} ticks"
+        )
+    finally:
+        await client.close()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(_check())
+    except Exception as exc:
+        raise SystemExit(f"Verification failed ({type(exc).__name__}). Check setup status.") from None
