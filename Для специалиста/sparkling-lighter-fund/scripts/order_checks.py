@@ -11,6 +11,7 @@ U32 = (1 << 32) - 1
 U48 = (1 << 48) - 1
 I64 = (1 << 63) - 1
 ORDER_INDEX = (1 << 60) - 1
+DEFAULT_EXPIRY_MS = 28 * 86400000
 
 
 def integer(name, value, low, high):
@@ -72,7 +73,14 @@ def group_fields(orders):
         raise ValueError("Expected params group of one to three orders")
     if any(type(o) is not GroupOrder for o in orders):
         raise ValueError("Pass GroupOrder values before ctypes conversion")
-    return [order_fields(asdict(o)) for o in orders]
+    rows = [order_fields(asdict(o)) for o in orders]
+    # Resolve the SDK default once. Per-leg clock reads may straddle a
+    # millisecond boundary and produce different expiries in the same group.
+    expiry = int(time.time() * 1000) + DEFAULT_EXPIRY_MS
+    for row in rows:
+        if row["OrderExpiry"] == -1:
+            row["OrderExpiry"] = expiry
+    return rows
 
 
 def signing_request(method, args, kwargs, slot):
@@ -127,7 +135,7 @@ def check_payload(actual, expected, started):
                 check_payload(item, original, started)
         elif field == "OrderExpiry" and value == -1:
             # SDK resolves the default into an absolute expiry during signing.
-            duration = 28 * 86400000
+            duration = DEFAULT_EXPIRY_MS
             integer(field, got, started + duration - 1000, int(time.time() * 1000) + duration + 1000)
         elif type(got) is not int or got != value:
             raise ValueError(f"Signed {field} differs from request")

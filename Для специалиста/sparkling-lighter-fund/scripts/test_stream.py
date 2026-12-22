@@ -245,6 +245,23 @@ class Trading(unittest.IsolatedAsyncioTestCase):
         tx = self.ws.commands[0]["data"]["tx_info"]
         self.assertEqual(tx["Nonce"], 7)
         self.assertEqual([o["Price"] for o in tx["Orders"]], [300000, 300000])
+        self.assertEqual(len({o["OrderExpiry"] for o in tx["Orders"]}), 1)
+
+    def test_group_defaults_share_one_timestamp_before_signing(self):
+        from dataclasses import replace
+        from order_checks import group_fields
+
+        orders = [
+            GroupOrder(0, 10 + i, 100, 300000, True, kind, 0, True, 300000) for i, kind in enumerate((2, 4))
+        ]
+
+        with patch("order_checks.time.time", return_value=1700000000) as clock:
+            rows = group_fields(orders)
+            clock.assert_called_once_with()
+            expected = 1700000000000 + 28 * 86400000
+            self.assertEqual([o["OrderExpiry"] for o in rows], [expected, expected])
+            explicit = group_fields([replace(o, order_expiry=expected - 1000) for o in orders])
+            self.assertEqual([o["OrderExpiry"] for o in explicit], [expected - 1000] * 2)
 
     async def test_command_debug_omits_signatures(self):
         with patch("logging.debug") as log:
