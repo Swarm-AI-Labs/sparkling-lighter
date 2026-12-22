@@ -1,4 +1,5 @@
 """Non-secret trading terms, loaded once per process. Never read credentials here."""
+
 import json
 import os
 from pathlib import Path
@@ -11,9 +12,25 @@ class TermsError(ValueError):
     pass
 
 
+NETWORKS = {
+    "testnet": ("https://api.testnet.lighter.xyz", 300),
+    "mainnet": ("https://mainnet.zklighter.elliot.ai", 304),
+}
+NETWORK = os.environ.get("SPARKLING_NETWORK", "testnet")
+if NETWORK not in NETWORKS:
+    raise TermsError("SPARKLING_NETWORK must be testnet or mainnet")
+API, CHAIN_ID = NETWORKS[NETWORK]
+WS_URL = "wss://" + API.removeprefix("https://") + "/stream"
+PERPS_FEE_TICKS = 50  # Sparkling, maker and taker, 0.5 bp per fill.
+
+
 class Terms(NamedTuple):
     integrator_account_index: int
-    perps_fee_ticks: int
+    network: str
+
+    @property
+    def perps_fee_ticks(self):
+        return PERPS_FEE_TICKS
 
 
 def location():
@@ -24,12 +41,12 @@ def location():
         return path
     # .../Sparkling Connect/{App.app/Contents/MacOS,Для специалиста/kit/scripts}
     source = sys.executable if getattr(sys, "frozen", False) else __file__
-    return Path(source).resolve().parents[3] / "sparkling.json"
+    return Path(source).resolve().parents[3] / f"{NETWORK}.json"
 
 
 def unique_fields(pairs):
     if len(dict(pairs)) != len(pairs):
-        raise TermsError("В sparkling.json повторяется поле.")
+        raise TermsError("В JSON повторяется поле.")
     return dict(pairs)
 
 
@@ -40,22 +57,22 @@ def read_terms(path):
         with os.fdopen(fd, "rb") as file:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022 or st.st_size > 4096:
-                raise TermsError("Нужен обычный файл sparkling.json без записи для группы и остальных.")
+                raise TermsError("Нужен обычный файл JSON без записи для группы и остальных.")
             raw = file.read(4097)
         if len(raw) > 4096:
-            raise TermsError("Слишком большой файл sparkling.json.")
+            raise TermsError("Слишком большой файл JSON.")
         values = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
     except OSError:
-        raise TermsError("Нет доступа к sparkling.json. Поместите его рядом с Sparkling Connect.app.") from None
+        raise TermsError("Нет доступа к JSON. Проверьте путь к файлу выбранной сети.") from None
     except (UnicodeError, json.JSONDecodeError, RecursionError):
-        raise TermsError("Неверный формат sparkling.json.") from None
+        raise TermsError("Неверный формат JSON.") from None
     if type(values) is not dict or set(values) != set(Terms._fields):
-        raise TermsError("Нужны только поля integrator_account_index и perps_fee_ticks.")
+        raise TermsError("Нужны только поля integrator_account_index и network.")
     terms = Terms(**values)
     if type(terms.integrator_account_index) is not int or not 0 < terms.integrator_account_index < 2**48:
         raise TermsError("Неверный номер интегратора.")
-    if type(terms.perps_fee_ticks) is not int or not 0 < terms.perps_fee_ticks < 10**6:
-        raise TermsError("Нужна положительная целая ставка в тиках меньше 100%.")
+    if terms.network != NETWORK:
+        raise TermsError(f"Network mismatch. Expected {NETWORK}.")
     return terms
 
 
@@ -65,7 +82,8 @@ def load():
 
 if __name__ == "__main__":
     try:
-        index, fee = load()
+        index, network = load()
+        fee = PERPS_FEE_TICKS
     except TermsError as error:
         sys.exit(str(error))
-    print(f"Sparkling {index} · maker/taker {fee} ticks · {fee/100:g} bp · {fee/10000:g}%")
+    print(f"{network} | Sparkling {index} · maker/taker {fee} ticks · {fee / 100:g} bp · {fee / 10000:g}%")

@@ -1,5 +1,6 @@
 """One private SQLite ledger per Core account. No credentials or signed payloads."""
 
+import asyncio
 import itertools
 import json
 import os
@@ -8,6 +9,15 @@ import time
 from pathlib import Path
 
 from fund_config import request
+from sparkling_terms import NETWORK
+
+
+def state_root(base=None):
+    root = Path(
+        base or os.environ.get("SPARKLING_STATE_DIR", "~/.local/state/sparkling-lighter-fund")
+    ).expanduser()
+    # Existing mainnet journals and slot locks must remain visible after upgrade.
+    return root if NETWORK == "mainnet" else root / "testnet"
 
 
 def trade_id(row):
@@ -17,7 +27,8 @@ def trade_id(row):
 class Ledger:
     def __init__(self, account, root):
         self.account = account
-        folder = Path(root).expanduser()
+        folder = state_root(root)
+        self.folder = folder
         folder.mkdir(parents=True, mode=0o700, exist_ok=True)
         if folder.is_symlink() or folder.stat().st_uid != os.getuid() or folder.stat().st_mode & 0o077:
             raise PermissionError("Use a private state directory (mode 700)")
@@ -27,7 +38,7 @@ class Ledger:
         journal = folder / f"pending-{int(account)}.db"
         if journal.is_symlink():
             raise PermissionError("Invalid pending file")
-        self.db = sqlite3.connect(path, timeout=5)
+        self.db = sqlite3.connect(path, timeout=5, check_same_thread=False)
         path.chmod(0o600)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
@@ -38,7 +49,7 @@ class Ledger:
         CREATE INDEX IF NOT EXISTS group_time ON grouped(ts);
         CREATE TABLE IF NOT EXISTS sync(started INTEGER);
         """)
-        self.journal = sqlite3.connect(journal, timeout=5)
+        self.journal = sqlite3.connect(journal, timeout=5, check_same_thread=False)
         journal.chmod(0o600)
         try:
             self.journal.execute("PRAGMA journal_mode=WAL")
@@ -47,9 +58,34 @@ class Ledger:
                 "CREATE TABLE IF NOT EXISTS pending(hash TEXT PRIMARY KEY, slot INTEGER, nonce INTEGER)"
             )
             self._migrate()
+            self._markers = {}
+            self._writes = asyncio.Lock()
+            self._history = asyncio.Lock()
         except BaseException:
             self.close()
             raise
+
+    async def run(self, fn, *args, journal=False):
+        """One writer per connection. Never release its lock with a thread still writing."""
+        async with self._writes if journal else self._history:
+            task = asyncio.create_task(asyncio.to_thread(fn, *args))
+            interrupted = False
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    interrupted = True
+            result = task.result()
+            if interrupted:
+                raise asyncio.CancelledError
+            return result
+
+    def load_pending(self, slot):
+        # The caller already owns the exclusive account+slot file lock.
+        self._markers = self.pending(slot)
+
+    def outstanding(self):
+        return self._markers.copy()
 
     def _migrate(self):
         # Serialize upgrades. Commit the new copy before dropping legacy rows.
@@ -115,6 +151,9 @@ class Ledger:
         sql = f"SELECT row FROM {table} ORDER BY ts DESC,length({col}) DESC,{col} DESC LIMIT ?"
         return [json.loads(v) for (v,) in self.db.execute(sql, (limit,))]
 
+    async def since_async(self, after, limit=500):
+        return await self.run(self.since, after, limit)
+
     def since(self, after, limit=500):
         """Read every local fill in insertion order, including late arrivals after recovery."""
         if not 1 <= limit <= 10000:
@@ -126,14 +165,16 @@ class Ledger:
         return dict(self.journal.execute("SELECT hash,nonce FROM pending WHERE slot=?", (slot,)))
 
     def mark(self, hashes, slot, nonces):
+        entries = [(h, slot, n) for h, n in zip(hashes, nonces, strict=True)]
         with self.journal as db:
-            db.executemany(
-                "INSERT INTO pending VALUES (?,?,?)", [(h, slot, n) for h, n in zip(hashes, nonces)]
-            )
+            db.executemany("INSERT INTO pending VALUES (?,?,?)", entries)
+        self._markers = {**self._markers, **{h: n for h, _, n in entries}}
 
     def resolve(self, hashes):
+        hashes = set(hashes)
         with self.journal as db:
             db.executemany("DELETE FROM pending WHERE hash=?", [(h,) for h in hashes])
+        self._markers = {h: n for h, n in self._markers.items() if h not in hashes}
 
 
 def recover(account, token, checkpoint, *, backfill=False):

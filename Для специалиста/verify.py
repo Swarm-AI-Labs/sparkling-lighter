@@ -13,7 +13,7 @@ from watch import watch
 
 async def run(path):
     if not path:
-        await watch(1,0)
+        await watch(1)
         return 'public'
     if connect is None: return "terms"
     file=Path(path)

@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import { pathToFileURL } from 'node:url'
 
-const endpoint = 'wss://mainnet.zklighter.elliot.ai/stream'
+const network = process.env.SPARKLING_NETWORK ?? 'testnet'
+if (!['mainnet','testnet'].includes(network)) throw new Error('Invalid SPARKLING_NETWORK')
+const endpoint = network === 'mainnet' ? 'wss://mainnet.zklighter.elliot.ai/stream' : 'wss://api.testnet.lighter.xyz/stream'
 export const feeds = Object.freeze([
-  'account_all', 'user_stats', 'account_all_trades', 'account_aggregated_trades'
+  'account_all', 'user_stats', 'account_all_trades', ...(network === 'mainnet' ? ['account_aggregated_trades'] : [])
 ])
 
 // Return metadata only. Never include remote error bodies or raw events in output.

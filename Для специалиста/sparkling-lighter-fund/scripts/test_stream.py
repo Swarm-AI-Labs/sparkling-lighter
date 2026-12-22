@@ -8,11 +8,11 @@ import tempfile
 import unittest
 from sparkling_terms import load
 
-TEST_ID, TEST_FEE = load()
+TEST_ID, TEST_FEE = load().integrator_account_index, load().perps_fee_ticks
 from unittest.mock import patch
 
 import lighter
-from feed import Rejected, Book, NotReady, UnknownOutcome
+from feed import LIVE_GROUPS, Rejected, Book, NotReady, UnknownOutcome
 from history import Ledger, recover
 from sparkling_lighter import API, SignerClient
 
@@ -140,6 +140,151 @@ class Trading(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.c.start([0], self.root.name), 3)
         self.http.reset_mock()
         self.history.reset_mock()
+
+    async def test_outer_refusal_with_nested_message(self):
+        async def reject(frame):
+            self.c.stream.reply(
+                {"id": json.loads(frame)["data"]["id"], "code": 21739, "data": {"message": "margin"}}
+            )
+
+        with patch.object(self.ws, "send", reject), self.assertRaises(Rejected):
+            await self.c.cancel_order(0, 1)
+        self.assertFalse(self.c.unresolved)
+        await self.c.cancel_order(0, 2)
+        self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_conflicting_outer_hash(self):
+        async def reject(frame):
+            self.c.stream.reply(
+                {"id": json.loads(frame)["data"]["id"], "tx_hash": "other", "data": {"code": 21739}}
+            )
+
+        with patch.object(self.ws, "send", reject), self.assertRaises(UnknownOutcome):
+            await self.c.cancel_order(0, 1)
+        self.assertTrue(self.c.unresolved)
+
+    async def test_ack_floor_after_later_failure(self):
+        await self.c.cancel_order(0, 1)
+        await self.c.cancel_order(0, 2)
+        a, b = self.c._accepted
+        self.emit_tx(a, 2)
+        self.emit_tx(b, 0)
+        await self.c._worker
+        self.assertFalse(await self.c.reconcile_pending())
+        with self.assertRaises(UnknownOutcome):
+            await self.c.cancel_order(0, 3)
+        self.http.side_effect = lambda *a, **k: dict(code=200, nonce=8)
+        self.assertTrue(await self.c.reconcile_pending())
+        await self.c.cancel_order(0, 4)
+        self.assertEqual(self.ws.commands[-1]["data"]["tx_info"]["Nonce"], 8)
+
+    async def test_receipt_updated_during_http(self):
+        await self.c._mark(["pending"], [7])
+        started = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def read(token):
+            started.set()
+            await resume.wait()
+            return 7
+
+        with patch.object(self.c, "_read_nonce", read):
+            self.emit_tx("pending", 0)
+            await asyncio.wait_for(started.wait(), 1)
+            self.emit_tx("pending", 2)
+            resume.set()
+            await asyncio.wait_for(self.c._worker, 1)
+        self.assertEqual(self.c.unresolved, {"pending": 7})
+
+    async def test_late_refusal_stale_cursor(self):
+        await self.c._mark(["pending"], [8])
+        self.c._on_refusal("pending")
+        await self.c._worker
+        self.assertEqual(self.c.unresolved, {"pending": 8})
+
+    async def test_busy_db_yields_to_event_loop(self):
+        journal = self.c.ledger.journal
+        other = sqlite3.connect(journal.execute("PRAGMA database_list").fetchone()[2])
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            task = asyncio.create_task(self.c.cancel_order(0, 1))
+            for _ in range(5):
+                await asyncio.sleep(0.01)
+                self.assertFalse(task.done())
+                self.assertFalse(self.ws.commands)
+        finally:
+            other.close()
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_cancel_during_journal_write(self):
+        import threading
+
+        entered = threading.Event()
+        release = threading.Event()
+        original = self.c.ledger.mark
+
+        def hold(*args):
+            entered.set()
+            if not release.wait(1):
+                raise AssertionError("event loop blocked by SQLite")
+            original(*args)
+
+        with patch.object(self.c.ledger, "mark", hold):
+            task = asyncio.create_task(self.c.cancel_order(0, 1))
+            self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+            task.cancel()
+            await asyncio.sleep(0.01)
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertFalse(self.c.unresolved)
+        self.assertFalse(self.ws.commands)
+        self.assertFalse(self.c._signed)
+        await self.c.cancel_order(0, 2)
+        self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_locked_history_does_not_stop_ws_ack(self):
+        db = sqlite3.connect(self.c.ledger.db.execute("PRAGMA database_list").fetchone()[2])
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            self.c.stream.apply(
+                dict(
+                    type="update/account_all_trades",
+                    channel=f"account_all_trades:{ACCOUNT}",
+                    trades=[
+                        dict(
+                            market_id=0,
+                            trade_id=1,
+                            timestamp=1737072000111,
+                            ask_account_id=ACCOUNT,
+                            bid_account_id=2,
+                        )
+                    ],
+                )
+            )
+            with self.assertRaises(NotReady):
+                self.c.stream.snapshot()
+            await asyncio.wait_for(self.c.cancel_order(0, 5), 0.8)
+        finally:
+            db.close()
+        await asyncio.wait_for(self.c.stream._history_queue.join(), 1)
+        self.assertEqual(self.c.stream.snapshot()["trades"][0]["trade_id"], 1)
+
+    async def test_network_pair_and_fixed_fee(self):
+        from sparkling_terms import NETWORK, WS_URL
+
+        self.assertEqual(self.c.chain_id, 300 if NETWORK == "testnet" else 304)
+        self.assertEqual(TEST_FEE, 50)
+        self.assertEqual(WS_URL, API.replace("https:", "wss:") + "/stream")
+        with self.assertRaises(ValueError):
+            SignerClient(
+                url=API,
+                chain_id=300 if NETWORK == "mainnet" else 304,
+                account_index=ACCOUNT,
+                api_private_keys={},
+            )
+        self.assertEqual(self.c.ledger.folder.name == "testnet", NETWORK == "testnet")
 
     async def test_local_rejection_preserves_cancel_nonce(self):
         for args in ({"integrator_taker_fee": TEST_FEE + 1}, {"integrator_account_index": TEST_ID + 1}):
@@ -387,7 +532,7 @@ class Trading(unittest.IsolatedAsyncioTestCase):
 
     async def test_orders_and_cancels(self):
         c = self.c
-        self.assertEqual(len(self.ws.subs), 7)
+        self.assertEqual(len(self.ws.subs), 7 if LIVE_GROUPS else 6)
         self.assertEqual(await c.get_best_price(0, False), 1000)
         await c.create_order(
             0, 1, 100, 300000, False, c.ORDER_TYPE_LIMIT, c.ORDER_TIME_IN_FORCE_GOOD_TILL_TIME
@@ -457,7 +602,7 @@ class Trading(unittest.IsolatedAsyncioTestCase):
                     ]
                 },
             )
-        for i in [2, 3, 2]:
+        for i in [2, 3, 2] if LIVE_GROUPS else []:
             emit(
                 "account_aggregated_trades",
                 trades=[
@@ -472,14 +617,18 @@ class Trading(unittest.IsolatedAsyncioTestCase):
                     )
                 ],
             )
+        await asyncio.wait_for(c._history_queue.join(), 2)
         state = c.snapshot()
         self.assertEqual(state["account"]["assets"]["1"]["balance"], "9")
         self.assertEqual(state["account"]["positions"]["0"], dict(sign=1, position="3"))
         self.assertEqual(len(state["trades"]), 1)
-        cursor, fill = c.ledger.since(0)[0]
+        cursor, fill = (await c.ledger.since_async(0))[0]
         self.assertEqual(fill["trade_id_str"], "9007199254740993")
-        self.assertFalse(c.ledger.since(cursor))
-        self.assertEqual(state["aggregatedTrades"][0]["fill_count"], 3)
+        self.assertFalse(await c.ledger.since_async(cursor))
+        if LIVE_GROUPS:
+            self.assertEqual(state["aggregatedTrades"][0]["fill_count"], 3)
+        else:
+            self.assertIsNone(state["aggregatedTrades"])
 
     async def test_timeout_and_late_reply(self):
         from unittest.mock import AsyncMock

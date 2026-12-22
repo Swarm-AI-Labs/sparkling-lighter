@@ -3,7 +3,7 @@
 import asyncio
 import fcntl
 import os
-from pathlib import Path
+from sparkling_terms import CHAIN_ID
 import time
 
 from fund_config import API, credentials
@@ -25,12 +25,14 @@ async def main():
     if not saved:
         raise SystemExit("Set SPARKLING_FUND_ENV to the credentials file.")
     account, slot, key = saved
-    root = Path(os.environ.get("SPARKLING_STATE_DIR", "~/.local/state/sparkling-lighter-fund")).expanduser()
-    ledger = Ledger(account, root)
+    ledger = await asyncio.to_thread(Ledger, account, None)
+    root = ledger.folder
     try:
         with (root / f"{account}-{slot}.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            signer = lighter.SignerClient(url=API, account_index=account, api_private_keys={slot: key})
+            signer = lighter.SignerClient(
+                url=API, chain_id=CHAIN_ID, account_index=account, api_private_keys={slot: key}
+            )
             try:
 
                 def token():
@@ -39,12 +41,12 @@ async def main():
                         raise RuntimeError("Cannot authorize history access")
                     return value
 
-                n, g = backfill(ledger, token)
+                n, g = await ledger.run(backfill, ledger, token)
                 print(f"Account {account}: {n} fills, {g} groups read. Pending records unchanged.")
             finally:
                 await signer.close()
     finally:
-        ledger.close()
+        await ledger.run(ledger.close)
 
 
 if __name__ == "__main__":

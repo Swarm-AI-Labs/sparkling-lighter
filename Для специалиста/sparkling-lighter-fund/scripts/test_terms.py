@@ -1,11 +1,12 @@
 """Tests for the external, non-secret terms file. No network calls."""
+
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from sparkling_terms import Terms, TermsError, read_terms, location
+from sparkling_terms import NETWORK, Terms, TermsError, read_terms, location
 from fund_config import valid_until
 
 
@@ -14,7 +15,12 @@ class ExternalTerms(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.file = Path(tmp.name) / "terms.json"
-        self.sample = Terms(98765, 17)
+        self.sample = Terms(98765, NETWORK)
+
+    def test_network_specific_default_path(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(location().name, f"{NETWORK}.json")
+            self.assertEqual(location().parent, Path(__file__).resolve().parents[3])
 
     def test_external_file(self):
         self.file.write_text(json.dumps(self.sample._asdict()))
@@ -27,7 +33,13 @@ class ExternalTerms(unittest.TestCase):
     def test_no_fallback(self):
         with self.assertRaises(TermsError):
             read_terms(self.file)
-        for text in ('{}', 'null', '[1]', '{', '{"integrator_account_index":1,"perps_fee_ticks":8,"perps_fee_ticks":7}'):
+        for text in (
+            "{}",
+            "null",
+            "[1]",
+            "{",
+            '{"integrator_account_index":1,"perps_fee_ticks":8,"perps_fee_ticks":7}',
+        ):
             self.file.write_text(text)
             with self.assertRaises(TermsError):
                 read_terms(self.file)
@@ -35,12 +47,34 @@ class ExternalTerms(unittest.TestCase):
     def test_invalid_values_and_unknown_keys(self):
         for key in Terms._fields:
             for value in (True, 1.5, None, "8", 0, -1, 2**64):
-                self.file.write_text(json.dumps({**self.sample._asdict(), key:value}))
+                self.file.write_text(json.dumps({**self.sample._asdict(), key: value}))
                 with self.assertRaises(TermsError):
                     read_terms(self.file)
-        self.file.write_text(json.dumps({**self.sample._asdict(), "extra":"value"}))
+        self.file.write_text(json.dumps({**self.sample._asdict(), "extra": "value"}))
         with self.assertRaises(TermsError):
             read_terms(self.file)
+
+    def test_wrong_profile_fee_or_host(self):
+        other = "testnet" if NETWORK == "mainnet" else "mainnet"
+        for change in ({"network": other}, {"perps_fee_ticks": 1}, {"url": "https://invalid"}):
+            self.file.write_text(json.dumps({**self.sample._asdict(), **change}))
+            with self.assertRaises(TermsError):
+                read_terms(self.file)
+
+    def test_wrong_network_credentials(self):
+        from fund_config import credentials
+
+        other = "testnet" if NETWORK == "mainnet" else "mainnet"
+        for net in (other, "", NETWORK):
+            self.file.write_text(
+                f"LIGHTER_NETWORK={net}\nLIGHTER_ACCOUNT_INDEX=10\nLIGHTER_API_KEY_INDEX=100\nLIGHTER_API_PRIVATE_KEY=fixture\n"
+            )
+            self.file.chmod(0o600)
+            if net == NETWORK:
+                self.assertEqual(credentials(self.file)[:2], (10, 100))
+            else:
+                with self.assertRaises(ValueError):
+                    credentials(self.file)
 
     def test_unsafe_path(self):
         self.file.write_text(json.dumps(self.sample._asdict()))
@@ -53,8 +87,13 @@ class ExternalTerms(unittest.TestCase):
             read_terms(self.file)
 
     def test_account_and_both_limits(self):
-        i, fee = self.sample
+        i, fee = self.sample.integrator_account_index, self.sample.perps_fee_ticks
         row = dict(account_index=i, approval_expiry=20, max_perps_taker_fee=fee, max_perps_maker_fee=fee)
-        for change in ({}, {"account_index":i+1}, {"max_perps_maker_fee":fee-1}, {"max_perps_taker_fee":fee-1}):
+        for change in (
+            {},
+            {"account_index": i + 1},
+            {"max_perps_maker_fee": fee - 1},
+            {"max_perps_taker_fee": fee - 1},
+        ):
             state = {"approved_integrators": [{**row, **change}]}
             self.assertEqual(valid_until(state, 10, self.sample), 0 if change else 20)

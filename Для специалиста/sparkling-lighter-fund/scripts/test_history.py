@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from backfill import backfill
-from history import Ledger, recover
+from history import Ledger, recover, state_root
 
 
 class HistoryTests(unittest.TestCase):
@@ -15,7 +15,8 @@ class HistoryTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.path = self.root / "core-1.db"
+        state_root(self.root).mkdir(exist_ok=True, mode=0o700)
+        self.path = state_root(self.root) / "core-1.db"
 
     def test_legacy_migration_and_history_replacement(self):
         old = sqlite3.connect(self.path)

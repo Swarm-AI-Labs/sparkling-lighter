@@ -6,7 +6,7 @@ from lighter.nonce_manager import OptimisticNonceManager
 import time
 import json
 import fcntl
-from pathlib import Path
+from sparkling_terms import CHAIN_ID, NETWORK
 from feed import Stream, NotReady, Rejected, UnknownOutcome
 from history import Ledger
 from lighter.models.resp_send_tx import RespSendTx
@@ -15,7 +15,7 @@ from lighter.models.resp_send_tx_batch import RespSendTxBatch
 import lighter
 
 from fund_config import API, ENV, credentials, request, valid_until
-from onboard import is_plus, TERMS, INTEGRATOR, INTEGRATOR_FEE
+from onboard import fee_eligible, TERMS, INTEGRATOR, INTEGRATOR_FEE
 
 OURS = dict(
     integrator_account_index=INTEGRATOR,
@@ -26,8 +26,8 @@ OURS = dict(
 
 def _verify(index, token):
     info = request("/api/v1/accountLimits", auth=token, account_index=index)
-    if info.get("code") != 200 or not is_plus(info.get("user_tier") or ""):
-        raise RuntimeError("Plus unconfirmed. Stop and check setup.")
+    if info.get("code") != 200 or not fee_eligible(info.get("user_tier") or ""):
+        raise RuntimeError("Client tier ineligible or unverified for partner fees. Stop and check setup.")
     result = request("/api/v1/account", auth=token, by="index", value=index)
     if (
         result.get("code") != 200
@@ -61,9 +61,9 @@ class _WsNonces(OptimisticNonceManager):
         async with super().lock(api_key):
             client = self.client
             client.stream.require()
-            if client.unresolved or client._refresh or client._wake.is_set():
+            if client._blocked():
                 await client.reconcile_pending()
-                if client.unresolved or client._refresh or client._wake.is_set():
+                if client._blocked():
                     raise UnknownOutcome("Reconcile pending transactions before using this key")
                 client.stream.require()
             before = self.nonce[api_key]
@@ -85,6 +85,17 @@ class _WsNonces(OptimisticNonceManager):
 
 
 class SignerClient(lighter.SignerClient):
+    def __init__(self, url, account_index, api_private_keys, **kwargs):
+        if url != API or kwargs.pop("chain_id", CHAIN_ID) != CHAIN_ID:
+            raise ValueError("Signer network does not match the selected environment")
+        super().__init__(
+            url=url,
+            account_index=account_index,
+            api_private_keys=api_private_keys,
+            chain_id=CHAIN_ID,
+            **kwargs,
+        )
+
     _verified = None
     stream = None
     ledger = None
@@ -94,12 +105,13 @@ class SignerClient(lighter.SignerClient):
         if self.stream is not None:
             raise RuntimeError("Client already started")
         self.slot = next(iter(self.api_key_dict))
-        root = Path(state_dir or "~/.local/state/sparkling-lighter-fund").expanduser()
-        self.ledger = Ledger(self.account_index, root)
-        self._lock_file = (root / f"{self.account_index}-{self.slot}.lock").open("a")
-        fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self._signed = {}
         self._submission_lock = asyncio.Lock()
+        self.ledger = await asyncio.to_thread(Ledger, self.account_index, state_dir)
+        self._lock_file = (self.ledger.folder / f"{self.account_index}-{self.slot}.lock").open("a")
+        fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        await self.ledger.run(self.ledger.load_pending, self.slot, journal=True)
+        self._floor = 0
+        self._signed = {}
         self.stream = Stream(self.account_index, self.ledger, markets, prepare=self._prepare)
         self._refresh = False
         self._accepted = {}
@@ -117,6 +129,15 @@ class SignerClient(lighter.SignerClient):
                 f"WebSocket startup timed out ({self.stream.last_error or 'snapshots pending'})"
             ) from None
 
+    def _blocked(self):
+        return bool(self.unresolved or self._refresh or self._wake.is_set())
+
+    async def _mark(self, hashes, nonces):
+        await self.ledger.run(self.ledger.mark, hashes, self.slot, nonces, journal=True)
+
+    async def _resolve(self, hashes):
+        await self.ledger.run(self.ledger.resolve, hashes, journal=True)
+
     async def _prepare(self):
         async with self._submission_lock:
             self._signed.clear()
@@ -124,6 +145,8 @@ class SignerClient(lighter.SignerClient):
             if set(self.stream.markets) - self._verified[2]:
                 raise ValueError("Invalid perp market")
             nonce = await self._read_nonce(token)
+            if nonce < self._floor:
+                raise NotReady("Server nonce behind executed transactions")
             if hasattr(self, "_next") and nonce < self._next:
                 # A sequencer failure may have rolled the cursor back while offline.
                 # Preserve the affected ACKs as unknown so the socket can reconnect
@@ -134,11 +157,12 @@ class SignerClient(lighter.SignerClient):
                     raise NotReady("Server nonce behind acknowledged submissions")
                 missing = {h: n for h, n in affected.items() if h not in pending}
                 if missing:
-                    self.ledger.mark(missing, self.slot, missing.values())
+                    await self._mark(missing, missing.values())
                 for h in affected:
                     del self._accepted[h]
             self._reset_nonce(nonce)
-            self._refresh = False
+            if self._refresh:
+                self._schedule_check()
             return token
 
     async def _read_nonce(self, token):
@@ -164,8 +188,17 @@ class SignerClient(lighter.SignerClient):
         if h not in self._accepted and h not in self.unresolved:
             return
         # Block a new reservation immediately, even before the worker gets the lock.
-        if tx.get("status") == 0 and h in self._accepted and self._terminal(tx, h, self._accepted[h]):
-            self._refresh = True
+        n = self._accepted.get(h, self.unresolved.get(h))
+        if self._terminal(tx, h, n):
+            if tx["status"] == 2:
+                self._floor = max(self._floor, n + 1)
+                if h in self._accepted and not self._refresh:
+                    del self._accepted[h]
+                    return
+            elif h in self._accepted:
+                self._refresh = True
+        elif h in self._accepted:
+            return
         self._schedule_check()
 
     def _on_refusal(self, expected):
@@ -203,26 +236,28 @@ class SignerClient(lighter.SignerClient):
         """Check account_tx, optionally querying missing receipts by hash. Never replay."""
         async with self._submission_lock:
             self._wake.clear()
+            failed = {}
             for h, n in list(self._accepted.items()):
                 tx = self.stream.txs.get(h)
                 if self._terminal(tx, h, n):
-                    if tx["status"] == 0:
+                    if tx["status"] == 2:
+                        self._floor = max(self._floor, n + 1)
+                        del self._accepted[h]
+                    else:
+                        failed[h] = n
                         self._refresh = True
-                    del self._accepted[h]
             pending = self.unresolved
-            if pending and self._refused == set(pending) and not self._refused.intersection(self.stream.txs):
-                # Late API rejection has no account_tx. Check the server cursor
-                # before releasing a reservation abandoned by wait_for.
-                self._refresh = True
-                self.ledger.resolve(pending)
-                pending = {}
             if not pending and not self._refresh:
                 return True
+            refused = bool(pending and self._refused == set(pending))
+            if refused and self._refused.intersection(self.stream.txs):
+                return False
             token, error = self.create_auth_token_with_expiry(api_key_index=self.slot)
             if error or not token:
                 raise NotReady("Cannot authorize nonce reconciliation")
-            executed = []
             for h, n in pending.items():
+                if refused:
+                    break
                 tx = self.stream.txs.get(h)
                 if lookup and not self._terminal(tx, h, n):
                     tx = await asyncio.to_thread(request, "/api/v1/tx", auth=token, by="hash", value=h)
@@ -231,23 +266,33 @@ class SignerClient(lighter.SignerClient):
                 if not self._terminal(tx, h, n):
                     return False
                 if tx["status"] == 2:
-                    executed.append(n)
+                    self._floor = max(self._floor, n + 1)
             nonce = await self._read_nonce(token)
-            if pending and nonce < min(pending.values()):
+            # account_tx can supersede an earlier result while HTTP is in flight.
+            # The worker will repeat the whole comparison on the new snapshot.
+            if self._wake.is_set() or nonce < self._floor:
                 return False
-            if any(n >= nonce for n in executed) or any(n >= nonce for n in self._accepted.values()):
+            if (pending or failed) and nonce < min((*pending.values(), *failed.values())):
                 return False
-            self._reset_nonce(nonce)
+            if any(n >= nonce for h, n in self._accepted.items() if h not in failed):
+                return False
             if pending:
-                self.ledger.resolve(pending)
+                self._refresh = True
+                await self._resolve(pending)
+                if self._wake.is_set() or nonce < self._floor:
+                    await self._mark(pending, pending.values())
+                    return False
+            for h in failed:
+                del self._accepted[h]
+            self._reset_nonce(nonce)
             self._refresh = False
             return True
 
     @property
     def unresolved(self):
-        return self.ledger.pending(self.slot)
+        return self.ledger.outstanding()
 
-    def acknowledge_reconciled(self, hashes):
+    async def acknowledge_reconciled(self, hashes):
         """Operator-only. Call after independent reconciliation, then close and reconnect."""
         if not hashes or set(hashes) != set(self.unresolved):
             raise ValueError("Specify every reconciled hash for this slot")
@@ -255,7 +300,8 @@ class SignerClient(lighter.SignerClient):
             raise RuntimeError("Wait for in-flight transactions to finish")
         self._verified = None
         self._signed.clear()
-        self.ledger.resolve(hashes)
+        async with self._submission_lock:
+            await self._resolve(hashes)
 
     async def close(self):
         if self.stream:
@@ -265,8 +311,9 @@ class SignerClient(lighter.SignerClient):
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
         if self.ledger:
-            self.ledger.close()
-            self.ledger = None
+            async with self._submission_lock:
+                await self.ledger.run(self.ledger.close)
+                self.ledger = None
         if self._lock_file:
             self._lock_file.close()
             self._lock_file = None
@@ -275,8 +322,8 @@ class SignerClient(lighter.SignerClient):
     async def verify(self):
         """Check startup conditions without sending any order. Keep cancellations independent."""
         self._verified = None
-        if self.url != API or self.chain_id != 304 or len(self.api_key_dict) != 1:
-            raise RuntimeError("Use one Lighter Core mainnet trading key.")
+        if self.url != API or self.chain_id != CHAIN_ID or len(self.api_key_dict) != 1:
+            raise RuntimeError("Use one Lighter Core trading key.")
         slot = next(iter(self.api_key_dict))
         token, err = self.create_auth_token_with_expiry(api_key_index=slot)
         if err or not token:
@@ -289,7 +336,7 @@ class SignerClient(lighter.SignerClient):
     def _fields(self, markets, kw):
         if self.stream:
             self.stream.require()
-            if self.unresolved or self._refresh:
+            if self._blocked():
                 raise UnknownOutcome("Reconcile pending transactions before trading")
         if not self._verified:
             raise RuntimeError("Start a verified connection before signing.")
@@ -375,7 +422,7 @@ class SignerClient(lighter.SignerClient):
             raise ValueError("Invalid transaction count")
         async with self._submission_lock:
             self.stream.require()
-            if self.unresolved or self._refresh:
+            if self._blocked():
                 raise UnknownOutcome("Resolve earlier submission before using this key")
             keys = list(zip(kinds, infos))
             if any(k not in self._signed for k in keys):
@@ -401,10 +448,18 @@ class SignerClient(lighter.SignerClient):
                 command, payload = "jsonapi/sendtx", dict(tx_type=kinds[0], tx_info=json.loads(infos[0]))
             try:
                 self._refused.clear()
-                self.ledger.mark(hashes, self.slot, nonces)
-            except Exception:
-                # No network call has happened. Discard the whole signing reservation.
+                await self._mark(hashes, nonces)
+                # The socket or a previously acknowledged transaction can change
+                # while the journal is busy. Nothing has been sent yet.
+                self.stream.require()
+                if self._refresh or self._wake.is_set() or self.stream.generation != generations[0]:
+                    raise NotReady("Submission state changed during journal write")
+                if not all(cancels) and (not self._verified or self._verified[1] <= time.time() * 1000):
+                    raise NotReady("Approval expired during journal write")
+            except BaseException:
                 self._reset_nonce(self._next)
+                if self.unresolved:
+                    await self._resolve(hashes)
                 raise
             for k in keys:
                 del self._signed[k]
@@ -417,7 +472,14 @@ class SignerClient(lighter.SignerClient):
                     ) from exc
                 self._reset_nonce(self._next)
                 self._refresh = self._refresh or exc.code in (21104, 21105)
-                self.ledger.resolve(hashes)
+                try:
+                    await self._resolve(hashes)
+                except Exception as journal_error:
+                    raise Rejected(exc.code) from journal_error
+                if any(h in self.stream.txs for h in hashes):
+                    self._refresh = True
+                    await self._mark(hashes, nonces)
+                    raise UnknownOutcome("Receipt arrived during refusal cleanup") from exc
                 raise
             # A cancellation/timeout before this point intentionally leaves the
             # entire batch journalled. account_tx can arrive before or after ACK.
@@ -431,7 +493,7 @@ class SignerClient(lighter.SignerClient):
                 self._accepted.pop(next(iter(self._accepted)))
             try:
                 response = (RespSendTxBatch if batch else RespSendTx).from_dict(result)
-                self.ledger.resolve(hashes)
+                await self._resolve(hashes)
             except Exception as exc:
                 raise UnknownOutcome("Accepted, local confirmation failed. Do not retry.") from exc
             return response
@@ -458,7 +520,7 @@ async def _check():
         if client.unresolved:
             raise UnknownOutcome("Outstanding transactions")
         print(
-            f"Verified | WebSocket ready | account {client.account_index} | Plus | Sparkling {INTEGRATOR} | maker/taker {INTEGRATOR_FEE} ticks"
+            f"Verified | WebSocket ready | account {client.account_index} | {NETWORK} | Sparkling {INTEGRATOR} | maker/taker {INTEGRATOR_FEE} ticks"
         )
     finally:
         await client.close()

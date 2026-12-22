@@ -30,10 +30,10 @@ Keep raw fills and aggregate totals as separate views. Never sum them together. 
 When a public mainnet index is available and a network check is appropriate, use Node.js 22.4+ from this skill directory. Replace the example index with the requested public index. The endpoint sees the IP and index.
 
 ```sh
-node scripts/probe.mjs 1
+SPARKLING_NETWORK=mainnet node scripts/probe.mjs 1
 ```
 
-This opens one public connection, subscribes to the four channels, responds to ping and closes on success or after a 12-second deadline. It reports acknowledgement times since start and missing channels. Exit codes are 0 for all acknowledgements, 1 for incomplete or failed connection and 2 for invalid usage or setup. Never infer fill delivery, trading latency, account ownership, tier, uptime or available quota from this probe.
+This opens one public connection, subscribes to four channels on Mainnet or three on Testnet (no live grouped fills), responds to ping and closes on success or after a 12-second deadline. It reports acknowledgement times since start and missing channels. Exit codes are 0 for all acknowledgements, 1 for incomplete or failed connection and 2 for invalid usage or setup. Never infer fill delivery, trading latency, account ownership, tier, uptime or available quota from this probe.
 
 ## 3. Recover without losing or duplicating fills
 

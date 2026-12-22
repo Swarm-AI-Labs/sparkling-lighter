@@ -3,16 +3,16 @@ import AppKit
 
 let blue = Color(red:0.31,green:0.65,blue:1)
 let sky = Color(red:0.65,green:0.84,blue:1)
-let helpText = "Помогите подключить наш счёт Lighter к Sparkling. Проверьте тариф Plus и разрешение на комиссию из sparkling.json. Подготовьте файл подключения на моём Mac и помогите сверить данные с ботом до начала торговли. Ключи в чат не отправляйте."
+let helpText = "Помогите подключить наш счёт Lighter к Sparkling. Проверьте сеть и разрешение на комиссию Sparkling. Подготовьте файл подключения на моём Mac и помогите сверить данные с ботом до начала торговли. Ключи в чат не отправляйте."
 
-func verify(_ path:String?) -> String {
+func verify(_ path:String?, _ network:String) -> String {
     guard let url=Bundle.main.url(forAuxiliaryExecutable:"CheckConnection") else {return "missing"}
     let proc=Process(), input=Pipe(), output=Pipe()
     proc.executableURL=url
     proc.standardInput=input
     proc.standardOutput=output
     proc.standardError=FileHandle.nullDevice
-    proc.environment=["HOME":NSHomeDirectory(),"PATH":"/usr/bin:/bin","LANG":"en_US.UTF-8","TMPDIR":NSTemporaryDirectory()]
+    proc.environment=["SPARKLING_NETWORK":network,"HOME":NSHomeDirectory(),"PATH":"/usr/bin:/bin","LANG":"en_US.UTF-8","TMPDIR":NSTemporaryDirectory()]
     do {
         let payload = try JSONSerialization.data(withJSONObject: path.map{["path":$0]} ?? ["mode":"public"])
         try proc.run()
@@ -26,15 +26,16 @@ func verify(_ path:String?) -> String {
 }
 
 struct Wizard: View {
+    @State var network = "testnet"
     @State var status = "home"
     @State var copied = false
-    var preset:String { NSHomeDirectory()+"/.config/sparkling-lighter-fund/.env" }
+    var preset:String { NSHomeDirectory()+"/.config/sparkling-lighter-fund/\(network).env" }
     var hasPreset:Bool { FileManager.default.fileExists(atPath:preset) }
     var checking:Bool { status == "checking" }
     func check(_ path:String?){
         status="checking"
         DispatchQueue.global(qos:.userInitiated).async {
-            let response=verify(path)
+            let response=verify(path, network)
             DispatchQueue.main.async{status=response}
         }
     }
@@ -65,7 +66,7 @@ struct Wizard: View {
     }
     var result:(String,String,Bool){
         if status.hasPrefix("verified "), let id=Int(status.dropFirst(9)), id>=0 {
-            return ("Счёт №\(String(id)) проверен","Тариф Plus и доступ к данным счёта подтверждены. Проверка завершена. До начала торговли сверьте позиции и заявки с Lighter вместе с тем, кто обслуживает бота.",true)
+            return ("Счёт №\(String(id)) проверен","Условия счёта и доступ к данным счёта подтверждены. Проверка завершена. До начала торговли сверьте позиции и заявки с Lighter вместе с тем, кто обслуживает бота.",true)
         }
         switch status {
         case "public":return ("Биржа отвечает","Получены обновления цен. Эта проверка не использовала ваш счёт. Для проверки счёта выберите файл подключения.",true)
@@ -73,10 +74,10 @@ struct Wizard: View {
         case "permissions":return ("Проверьте доступ к файлу","Попросите специалиста сделать файл доступным только вам. Не передавайте содержимое файла в чат.",false)
         case "busy":return ("Счёт уже используется","Попросите владельца приостановить бота и повторите проверку, когда он подтвердит остановку.",false)
         case "pending":return ("Есть неподтверждённые заявки","Перед запуском бота попросите владельца сверить статус заявок и сделки в Lighter. Повторно отправлять заявки нельзя.",false)
-        case "terms":return ("Проверьте условия подключения","Поместите полученный от Sparkling файл sparkling.json рядом с приложением. Проверьте его содержимое и права доступа.",false)
+        case "terms":return ("Проверьте условия подключения","Поместите полученный от Sparkling файл выбранной сети рядом с приложением. Проверьте его содержимое и права доступа.",false)
         case "missing":return ("Мастер не запустился","Проверьте комплект вместе со специалистом. Не отключайте защиту компьютера.",false)
         case "timeout":return ("Биржа не ответила вовремя","Проверьте интернет и попробуйте позже. Проверка счёта не завершена.",false)
-        default:return ("Связь не подтверждена","Проверьте соединение с интернетом. Если ошибка повторится, попросите владельца проверить тариф Plus, файл подключения и разрешение для Sparkling.",false)
+        default:return ("Связь не подтверждена","Проверьте соединение с интернетом. Если ошибка повторится, попросите владельца проверить сеть, файл подключения и разрешение для Sparkling.",false)
         }
     }
     var body: some View{
@@ -89,9 +90,13 @@ struct Wizard: View {
                 }
                 Text("sparkling").font(.system(size:24,weight:.semibold)).tracking(-1.1)
                 Spacer()
-                (Text("Lighter ").foregroundColor(.white) + Text("Plus").foregroundColor(blue)).font(.system(size:18,weight:.semibold)).tracking(-0.55)
+                Text("Lighter Core").foregroundColor(blue).font(.system(size:18,weight:.semibold)).tracking(-0.55)
             }.padding(.bottom,8)
             if status=="home" {
+                Picker("Сеть", selection:$network) {
+                    Text("Testnet · тестовые средства").tag("testnet")
+                    Text("Mainnet · реальные средства").tag("mainnet")
+                }.pickerStyle(.segmented)
                 if hasPreset {action("Проверить сохранённый счёт","checkmark.shield",true){check(preset)}}
                 action(hasPreset ? "Выбрать другой файл":"Выбрать файл подключения","folder",!hasPreset){choose()}
                 action("У меня нет файла","questionmark.circle"){copied=false;status="help"}
@@ -116,7 +121,7 @@ struct Wizard: View {
                 Spacer()
                 action("Вернуться к началу","arrow.left",true){status="home"}
             }
-        }.padding(28).frame(width:510,height:status == "home" ? (hasPreset ? 386 : 318) : (status == "help" ? 421 : 372),alignment:.center).foregroundColor(.white)
+        }.padding(28).frame(width:510,height:status == "home" ? (hasPreset ? 432 : 364) : (status == "help" ? 421 : 372),alignment:.center).foregroundColor(.white)
         .background(LinearGradient(colors:[Color(red:0.045,green:0.115,blue:0.22), Color(red:0.025,green:0.035,blue:0.052)],startPoint:.topLeading,endPoint:.bottomTrailing))
         .preferredColorScheme(.dark)
     }
@@ -124,7 +129,7 @@ struct Wizard: View {
 @main
 struct ConnectApp: App {
     var body: some Scene{
-        Window("Sparkling · Lighter Plus", id:"main"){
+        Window("Sparkling · Lighter Core", id:"main"){
             Wizard()
         }.windowResizability(.contentSize)
     }

@@ -10,11 +10,10 @@ import urllib.error
 import warnings
 
 from fund_config import API, ENV, credentials, request, valid_until
-from sparkling_terms import load
+from sparkling_terms import load, NETWORK, CHAIN_ID, PERPS_FEE_TICKS
 
 TERMS = load()
-INTEGRATOR, INTEGRATOR_FEE = TERMS
-PLUS_MAKER, PLUS_TAKER = 40, 100
+INTEGRATOR, INTEGRATOR_FEE = TERMS.integrator_account_index, PERPS_FEE_TICKS
 
 get = request
 saved = credentials
@@ -95,8 +94,9 @@ def tier_info(auth, index):
     return info
 
 
-def is_plus(tier):
-    return tier == "plus"
+def fee_eligible(tier):
+    # accountLimits renamed premium to advanced. Unknown types fail closed.
+    return isinstance(tier, str) and re.fullmatch(r"plus|(?:advanced|premium)(?:_[0-9]+)?", tier) is not None
 
 
 def show_tier(index, info):
@@ -109,54 +109,18 @@ def show_tier(index, info):
             f"taker {(taker + INTEGRATOR_FEE) / 100:g}"
         )
 
-        if is_plus(info["user_tier"]) and (maker, taker) != (PLUS_MAKER, PLUS_TAKER):
-            print("WARNING: Actual Plus rates differ from the example. Review before trading.")
     else:
         print("WARNING: Verify actual exchange rates before trading.")
 
 
-def ensure_plus(client, index, slot, status_only=False):
+def check_tier(client, index, slot):
     auth, err = client.create_auth_token_with_expiry(api_key_index=slot)
     if err or not auth:
         sys.exit("Could not authenticate with the saved trading key.")
     info = tier_info(auth, index)
     show_tier(index, info)
-    tier = info["user_tier"]
-    if status_only or is_plus(tier):
-        return info
-    downgrade = re.fullmatch(r"(?:advanced|premium)(?:_[0-9]+)?", str(tier)) is not None
-    if tier not in ("standard", "std") and not downgrade:
-        sys.exit("Unrecognized tier. No tier change requested.")
-
-    print("Plus applies to the L1 address, including other keys and subaccounts.")
-    print(f"Plus example with Sparkling: maker {(PLUS_MAKER + INTEGRATOR_FEE)/100:g} bps, "
-          f"taker {(PLUS_TAKER + INTEGRATOR_FEE)/100:g} bps.")
-    print("Plus has a 300 ms taker delay and 4,000 submission requests per minute.")
-    if downgrade:
-        print("Downgrade from Advanced: pause strategies and review open orders first.")
-        print("Wait at least 24 hours since the last tier change. Plus supports up to 16 subaccounts.")
-    else:
-        print("Leaving Standard resets your L1 volume quota to 1,000.")
-    if input(f"Enter account number {index} to switch to Plus, or press Enter to cancel: ").strip() != str(
-        index
-    ):
-        sys.exit("No tier change requested.")
-
-    reply = authed("/api/v1/changeAccountTier", auth, form={"account_index": index, "new_tier": "plus"})
-    if reply.get("code") != 200:
-        sys.exit(f"Plus not confirmed (code {reply.get('code')}). Run ./setup.sh --status.")
-
-    # Never repeat the write. Only a fresh read confirming Plus counts.
-    def confirmed():
-        nonlocal info
-        updated = tier_info(auth, index)
-        if not is_plus(updated["user_tier"]):
-            return False
-        info = updated
-        show_tier(index, updated)
-        return True
-
-    wait("Plus activation", confirmed)
+    if not fee_eligible(info["user_tier"]):
+        sys.exit("Partner fees require an eligible client tier (Plus or Advanced). No tier change requested.")
     return info
 
 
@@ -172,7 +136,7 @@ def wallet():
         sys.exit("Invalid wallet key.")
     result = get("/api/v1/accountsByL1Address", l1_address=address)
     if result.get("code") != 200 or not result.get("sub_accounts"):
-        sys.exit("No verified Lighter account. Check the wallet in app.lighter.xyz.")
+        sys.exit("No verified Lighter account. Check the wallet on the selected network.")
     # Only the master account is supported by this kit.
     index = min(int(s["index"]) for s in result["sub_accounts"])
     return secret, index
@@ -198,12 +162,12 @@ async def register():
     key, public, err = lighter.create_api_key()
     if err or not key or not public:
         sys.exit("Could not generate a key.")
-    c = lighter.SignerClient(url=API, account_index=index, api_private_keys={slot: key})
+    c = lighter.SignerClient(url=API, chain_id=CHAIN_ID, account_index=index, api_private_keys={slot: key})
     try:
         # Keep the new key recoverable if registration succeeds but the response is lost.
         with os.fdopen(os.open(ENV, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
             f.write(
-                f"LIGHTER_ACCOUNT_INDEX={index}\nLIGHTER_API_KEY_INDEX={slot}\nLIGHTER_API_PRIVATE_KEY={key}\n"
+                f"LIGHTER_NETWORK={NETWORK}\nLIGHTER_ACCOUNT_INDEX={index}\nLIGHTER_API_KEY_INDEX={slot}\nLIGHTER_API_PRIVATE_KEY={key}\n"
             )
         resp, err = await c.change_api_key(eth_private_key=secret, new_pubkey=public, api_key_index=slot)
         if err or not resp or resp.code != 200:
@@ -218,34 +182,36 @@ async def main(args=None):
     import lighter
 
     args = sys.argv[1:] if args is None else args
-    if args not in ([], ["--status"], ["--plus"]):
-        sys.exit("Run sh setup.sh [--status | --plus]")
+    if args not in ([], ["--status"]):
+        sys.exit("Run sh setup.sh [--status]")
     readonly = args == ["--status"]
     if not readonly and not sys.stdin.isatty():
         sys.exit("Run setup personally in an interactive terminal.")
-    print(f"Lighter Core | Target Plus | Sparkling {INTEGRATOR} | perps maker/taker "
-          f"+{INTEGRATOR_FEE/100:g} bp ({INTEGRATOR_FEE} ticks each).")
+    print(
+        f"Lighter Core | {NETWORK} | Sparkling {INTEGRATOR} | perps maker/taker "
+        f"+{INTEGRATOR_FEE / 100:g} bp ({INTEGRATOR_FEE} ticks each)."
+    )
     have, secret = saved(), None
     if not have:
         if args:
             sys.exit("No saved trading key. Run sh setup.sh for initial setup.")
         have, secret = await register()
     index, slot, key = have
-    c = lighter.SignerClient(url=API, account_index=index, api_private_keys={slot: key})
+    c = lighter.SignerClient(url=API, chain_id=CHAIN_ID, account_index=index, api_private_keys={slot: key})
     try:
         if c.check_client():
             sys.exit("Trading key verification failed. Check this slot on Lighter.")
         now = int(time.time() * 1000)
+        check_tier(c, index, slot)
         state = account(index)
         expires = valid_until(state, now, TERMS)
         if readonly:
-            info = ensure_plus(c, index, slot, status_only=True)
             print(
                 "Sparkling approval active."
                 if expires
                 else "Sparkling approval missing, expired or insufficient."
             )
-            if not expires or not is_plus(info["user_tier"]):
+            if not expires:
                 sys.exit("Not ready. Run sh setup.sh in your terminal.")
         else:
             kw = approval(state, now)
@@ -256,9 +222,7 @@ async def main(args=None):
                     f"Account {index} | Sparkling {INTEGRATOR} | proposed approval limits in ticks and expiry in Unix ms"
                 )
                 print(kw)
-                print(
-                    "100 ticks = 1 bp. New approvals last 365 days. Higher existing limits are preserved."
-                )
+                print("100 ticks = 1 bp. New approvals last 365 days. Higher existing limits are preserved.")
                 if input("Type APPROVE to authorize these caps: ").strip() != "APPROVE":
                     sys.exit("Approval cancelled. Tier unchanged.")
                 if not secret:
@@ -272,10 +236,11 @@ async def main(args=None):
                     sys.exit("Approval unconfirmed. Check status before retrying.")
                 wait("Approval", lambda: approval(account(index), int(time.time() * 1000)) is None)
             secret = None
-            info = ensure_plus(c, index, slot)
-            if not is_plus(info["user_tier"]) or not valid_until(account(index), int(time.time() * 1000), TERMS):
+            if not valid_until(account(index), int(time.time() * 1000), TERMS):
                 sys.exit("Setup incomplete. Recheck status.")
-        print(f"Ready. Account {index} | Plus | Sparkling {INTEGRATOR} | maker/taker +{INTEGRATOR_FEE/100:g} bp.")
+        print(
+            f"Ready. Account {index} | {NETWORK} | Sparkling {INTEGRATOR} | maker/taker +{INTEGRATOR_FEE / 100:g} bp."
+        )
     finally:
         await c.close()
 

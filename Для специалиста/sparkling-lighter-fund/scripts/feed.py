@@ -11,10 +11,15 @@ from types import SimpleNamespace
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-from history import recover
+from history import recover, trade_id
 
-URL = "wss://mainnet.zklighter.elliot.ai/stream"
-PUBLIC = ("account_all", "user_stats", "account_all_trades", "account_aggregated_trades")
+from sparkling_terms import WS_URL as URL, NETWORK
+
+# Core testnet returns error 30005 for account_aggregated_trades.
+LIVE_GROUPS = NETWORK == "mainnet"
+PUBLIC = ("account_all", "user_stats", "account_all_trades") + (
+    ("account_aggregated_trades",) if LIVE_GROUPS else ()
+)
 PRIVATE = ("account_all_orders", "account_tx")
 
 
@@ -150,6 +155,8 @@ class Stream:
         self.on_tx = None
         self.on_refusal = None
         self._last_request = None
+        self._history_queue = asyncio.Queue(maxsize=256)
+        self._history_dirty = False
         self.generation = self.revision = 0
         self.ws = self.runner = self.last_error = None
 
@@ -171,6 +178,10 @@ class Stream:
 
     def snapshot(self, limit=100):
         self.require()
+        if self._history_dirty:
+            raise NotReady("Waiting for history commit")
+        if not 1 <= limit <= 10000:
+            raise ValueError("Invalid history window")
         return dict(
             revision=self.revision,
             generation=self.generation,
@@ -178,8 +189,8 @@ class Stream:
             stats=copy.deepcopy(self.stats),
             orders=copy.deepcopy(self.orders),
             transactions=copy.deepcopy(self.txs),
-            trades=self.ledger.recent(False, limit),
-            aggregatedTrades=self.ledger.recent(True, limit),
+            trades=copy.deepcopy(self._tail[0][:limit]),
+            aggregatedTrades=copy.deepcopy(self._tail[1][:limit]) if LIVE_GROUPS else None,
         )
 
     async def changed(self, revision):
@@ -245,7 +256,57 @@ class Stream:
                 await asyncio.sleep(delay + random.uniform(0, delay / 3))
                 delay = min(60, delay * 2)
 
+    def _commit_history(self, fills, groups, started=None):
+        self.ledger.apply(fills, groups, started)
+        if started is not None:
+            return tuple(self.ledger.recent(grouped, 10000) for grouped in (False, True))
+        # Merge a committed batch into the bounded snapshot, including late fills.
+        result = []
+        for grouped, incoming in enumerate((fills, groups)):
+            previous = self._tail[grouped]
+            if not incoming:
+                result.append(previous)
+                continue
+            if grouped:
+
+                def identity(row):
+                    return (str(row["order_id"]), row["type"], row["role"])
+
+                def order(row):
+                    return (int(row["last_timestamp"]), int(row["last_trade_id"]))
+            else:
+
+                def identity(row):
+                    return (int(row["market_id"]), trade_id(row))
+
+                def order(row):
+                    return (int(row["timestamp"]), trade_id(row))
+
+            items = {identity(row): row for row in previous}
+            for row in incoming:
+                key = identity(row)
+                if key not in items or (grouped and order(row)[1] > order(items[key])[1]):
+                    items[key] = row
+            result.append(sorted(items.values(), key=order, reverse=True)[:10000])
+        return tuple(result)
+
+    async def _write_history(self):
+        while True:
+            batch = [await self._history_queue.get()]
+            while not self._history_queue.empty():
+                batch.append(self._history_queue.get_nowait())
+            fills, groups = [], []
+            for i, records in batch:
+                (fills, groups)[i].extend(records)
+            self._tail = await self.ledger.run(self._commit_history, fills, groups)
+            for _ in batch:
+                self._history_queue.task_done()
+            self._history_dirty = not self._history_queue.empty()
+            self.notify()
+
     async def session(self, ws, token):
+        self._history_queue = asyncio.Queue(maxsize=256)
+        self._history_dirty = False
         self.ws = ws
         self.waiting = set(self.channels)
         self.state, self.stats, self.orders, self.txs = {}, {}, {}, {}
@@ -272,18 +333,26 @@ class Stream:
             fills, groups = [], []
             if self.history:
                 fills, groups = await asyncio.to_thread(
-                    recover, self.account, token, self.ledger.checkpoint()
+                    recover, self.account, token, await self.ledger.run(self.ledger.checkpoint)
                 )
             if reader.done() or getattr(ws, "close_code", None) is not None:
                 raise NotReady("Disconnected during recovery")
-            self.ledger.apply(fills + self.buffer[0], groups + self.buffer[1], started)
-            self.buffer = None
+            buffered, self.buffer = self.buffer, None
+            self._tail = await self.ledger.run(
+                self._commit_history, fills + buffered[0], groups + buffered[1], started
+            )
+            if reader.done() or getattr(ws, "close_code", None) is not None:
+                raise NotReady("Disconnected during history commit")
             self.generation += 1
             self.last_error = None
             self.ready.set()
             self.notify()
 
-        setup = asyncio.create_task(prime())
+        async def initialize():
+            await prime()
+            await self._write_history()
+
+        setup = asyncio.create_task(initialize())
         try:
             await asyncio.wait((reader, setup), return_when=asyncio.FIRST_COMPLETED)
             if reader.done():
@@ -339,7 +408,11 @@ class Stream:
                 if len(self.buffer[i]) > 20000:
                     raise NotReady("Recovery buffer full")
             elif records:
-                self.ledger.apply([] if i else records, records if i else [])
+                if self._history_queue.full():
+                    raise NotReady("History writer overloaded")
+                self._history_dirty = True
+                self._history_queue.put_nowait((i, records))
+                return
         elif name == "account_all_orders":
             if initial:
                 self.orders.clear()
@@ -366,28 +439,43 @@ class Stream:
             self.notify()
 
     def reply(self, msg):
-        payload = msg.get("data") or msg.get("result") or msg
-        if isinstance(payload, str):
-            payload = json.loads(payload)
-        err = msg.get("error") or payload.get("error")
-        detail = err if isinstance(err, dict) else {}
-        ids = [x for x in (msg.get("id"), payload.get("id"), detail.get("id")) if x is not None]
-        if len(set(ids)) > 1:
+        parts = [msg]
+        for field in ("data", "result"):
+            value = msg.get(field)
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    raise NotReady("Malformed WebSocket reply") from None
+            if isinstance(value, dict):
+                parts.append(value)
+        errors = [part["error"] for part in parts if part.get("error")]
+        parts.extend(err for err in errors if isinstance(err, dict))
+        ids = [p["id"] for p in parts if p.get("id") is not None]
+        if ids and any(i != ids[0] for i in ids):
             raise NotReady("Conflicting WebSocket reply identifiers")
         ident = ids[0] if ids else None
         last = self._last_request
         correlated = last is not None and ident == last[0]
-        if err:
-            code = detail.get("code", payload.get("code"))
-            if ident not in self.pending and not correlated:
-                if code in (23000, 429, 405):
-                    raise Throttled("WS throttled")
-                raise NotReady(f"WebSocket error {code}")
-            payload = {
-                "code": code,
-                "tx_hash": payload.get("tx_hash") or msg.get("tx_hash") or detail.get("tx_hash"),
-                "error": True,
-            }
+        codes = [p["code"] for p in parts if "code" in p]
+        hashes = [p["tx_hash"] for p in parts if p.get("tx_hash") is not None]
+        code = codes[0] if codes else None
+        if errors and ident not in self.pending and not correlated:
+            if code in (23000, 429, 405):
+                raise Throttled("WS throttled")
+            raise NotReady(f"WebSocket error {code}")
+        if (
+            any(type(c) is not int or c != code for c in codes)
+            or any(h != hashes[0] for h in hashes)
+            or (hashes and code != 200)
+        ):
+            payload = {"code": None, "error": True}
+        else:
+            payload = {**parts[-1], "code": code}
+            if hashes:
+                payload["tx_hash"] = hashes[0]
+            if errors:
+                payload["error"] = True
         if correlated:
             self._last_request = None
             if self.on_refusal and rejected(payload):

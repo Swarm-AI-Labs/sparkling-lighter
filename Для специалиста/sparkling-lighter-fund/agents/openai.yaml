@@ -1,6 +1,6 @@
 interface:
-  display_name: "Sparkling · Lighter Plus WS"
+  display_name: "Sparkling · Lighter Core WS"
   short_description: "Stream Lighter account data and trade perps via WebSocket"
-  default_prompt: "Use $sparkling-lighter-fund to prepare Lighter Plus onboarding and check WebSocket readiness and verify the fund's fee settings without placing trades."
+  default_prompt: "Use $sparkling-lighter-fund to prepare Lighter Core onboarding on the selected network and check WebSocket readiness and verify the fund's fee settings without placing trades."
 policy:
   allow_implicit_invocation: false
