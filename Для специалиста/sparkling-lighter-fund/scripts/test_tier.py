@@ -48,12 +48,16 @@ class TestTier(unittest.TestCase):
             ]
         }
         self.enter(patch.object(o, "account", return_value=self.client_state))
+        self.enter(patch.object(o, "check_fee_limits"))
         self.api = self.enter(patch.object(o, "authed"))
         self.confirm = self.enter(patch("builtins.input", return_value=str(INDEX)))
         self.enter(patch.object(o.time, "sleep"))
         self.enter(patch.object(o.sys.stdin, "isatty", return_value=True))
         self.output = self.enter(contextlib.redirect_stdout(io.StringIO()))
         self.client = Mock()
+        self.enter(patch.object(o.owner_wallet, "sign_approve_integrator", self.client.sign_approve_integrator))
+        self.client.change_api_key = self.enter(patch.object(o.owner_wallet, "change_api_key"))
+        self.permissions = self.enter(patch.object(o.key_limits, "configure"))
         self.client.create_auth_token_with_expiry.return_value = ("test-token", None)
         self.client.close = AsyncMock()
         self.client.check_client.return_value = None
@@ -142,10 +146,12 @@ class TestTier(unittest.TestCase):
             patch.dict(sys.modules, {"lighter": sdk}),
             patch.object(o, "wallet", return_value=("fixture", INDEX)),
             patch.object(o, "saved", return_value=(INDEX, 100, "test-key")),
-            patch.object(o, "account", side_effect=[{}, {}, self.client_state, self.client_state]),
+            patch.object(o, "account", side_effect=[{}, {}, {}, self.client_state, self.client_state]),
         ):
             asyncio.run(o.main([]))
         self.client.send_tx.assert_awaited_once_with(tx_type=1, tx_info="fixture")
+        self.permissions.assert_called_once()
+        self.assertEqual(self.permissions.call_args.kwargs["owner"], "fixture")
         kw = self.client.sign_approve_integrator.call_args.kwargs
         self.assertEqual((kw["api_key_index"], kw["nonce"]), (100, 7))
         with o.exclusive_slot(INDEX, 100) as (_, _, floor):
@@ -200,7 +206,7 @@ class TestTier(unittest.TestCase):
                     patch("lighter.SignerClient", return_value=self.client),
                     patch.object(o, "wallet", return_value=("fixture", INDEX)),
                     patch.object(o, "saved", return_value=(INDEX, 100, "test-key")),
-                    patch.object(o, "account", side_effect=[{}, {}, self.client_state]),
+                    patch.object(o, "account", side_effect=[{}, {}, {}, self.client_state]),
                     self.assertRaises(SystemExit),
                 ):
                     asyncio.run(o.main([]))
@@ -283,7 +289,7 @@ class TestTier(unittest.TestCase):
         self.assertFalse(o.ENV.exists())
 
     def test_registration_resumes_only_with_confirmation_and_same_pair(self):
-        self.client.change_api_key = AsyncMock(side_effect=[(None, "lost response"), (Mock(code=200), None)])
+        self.client.change_api_key.side_effect = [(None, "lost response"), (Mock(code=200), None)]
         with (
             patch("lighter.SignerClient", return_value=self.client),
             patch("lighter.create_api_key", return_value=("fixture", "public", None)) as create,
@@ -337,11 +343,12 @@ class TestTier(unittest.TestCase):
         self.assertEqual([x.args[0] for x in self.api.call_args_list], [GET])
         self.confirm.assert_not_called()
         self.assertIn("Ready.", self.output.getvalue())
+        self.assertTrue(self.permissions.call_args.kwargs["readonly"])
 
     def test_missing_env(self):
         with (
             patch.object(o, "saved", return_value=None),
-            patch.object(o.getpass, "getpass", side_effect=AssertionError),
+            patch.object(o.owner_wallet, "sign", side_effect=AssertionError),
         ):
             with self.assertRaises(SystemExit):
                 asyncio.run(o.main(["--status"]))

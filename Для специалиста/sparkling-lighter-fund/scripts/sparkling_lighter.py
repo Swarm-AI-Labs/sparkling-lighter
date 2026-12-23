@@ -113,6 +113,16 @@ class _WsNonces(OptimisticNonceManager):
 
 
 class SignerClient(lighter.SignerClient):
+    def _no_funds(self, *args, **kwargs):
+        raise PermissionError("This trading client cannot sign withdrawals or transfers.")
+
+    sign_withdraw = sign_transfer = sign_transfer_same_master_account = _no_funds
+
+    async def withdraw(self, *args, **kwargs):
+        self._no_funds()
+
+    transfer = transfer_same_master_account = withdraw
+
     def __init__(self, url, account_index, api_private_keys, **kwargs):
         integer("account_index", account_index, 0, U48 - 1)
         if len(api_private_keys) != 1:

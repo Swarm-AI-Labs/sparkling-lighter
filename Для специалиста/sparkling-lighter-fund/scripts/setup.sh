@@ -5,8 +5,8 @@ cd "$(dirname "$0")"
 unset PYTHONPATH PYTHONHOME
 export PYTHONNOUSERSITE=1 PIP_CONFIG_FILE=/dev/null
 case "${1-}" in
-  ""|--status|--prepare|--backfill|--repair-aggregates) ;;
-  *) echo "Usage: sh setup.sh [--prepare | --status | --backfill | --repair-aggregates]"; exit 2 ;;
+  ""|--status|--restrict|--prepare|--backfill|--repair-aggregates) ;;
+  *) echo "Usage: sh setup.sh [--prepare | --status | --restrict | --backfill | --repair-aggregates]"; exit 2 ;;
 esac
 [ "$#" -le 1 ] || exit 2
 py=.venv/bin/python

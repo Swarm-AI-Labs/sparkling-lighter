@@ -404,7 +404,9 @@ class Checks(f.Trading):
             patch.dict(os.environ, SPARKLING_STATE_DIR=self.root.name),
             patch("lighter.SignerClient", return_value=m),
             patch.object(onboard, "check_tier"),
+            patch.object(onboard.owner_wallet, "sign_approve_integrator", m.sign_approve_integrator),
             patch.object(onboard, "saved", return_value=(ACCOUNT, SLOT, "test-only")),
+            patch.object(onboard, "check_fee_limits"),
             patch.object(onboard, "wallet", return_value=("fixture", ACCOUNT)),
             patch.object(onboard, "account", side_effect=[{}, ok, ok]),
             patch("builtins.input", return_value="APPROVE"),
@@ -506,6 +508,7 @@ class Checks(f.Trading):
         with (
             patch.dict(os.environ, SPARKLING_STATE_DIR=str(Path(self.root.name) / "wizard")),
             patch.object(onboard, "ENV", env),
+            patch.object(onboard.owner_wallet, "change_api_key", m.change_api_key),
             patch.object(
                 onboard,
                 "saved",
@@ -514,6 +517,7 @@ class Checks(f.Trading):
             patch.object(onboard, "get", return_value={"code": 200, "api_keys": []}),
             patch("lighter.SignerClient", return_value=m),
             patch("lighter.create_api_key", return_value=("dummy", "dummy-public", None)),
+            patch.object(onboard, "check_fee_limits"),
             patch.object(onboard, "wallet", return_value=("fixture", ACCOUNT)),
             patch("builtins.input", return_value=str(ACCOUNT)),
             patch.object(sys.stdin, "isatty", return_value=True),
