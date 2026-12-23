@@ -508,6 +508,8 @@ class Checks(f.Trading):
         with (
             patch.dict(os.environ, SPARKLING_STATE_DIR=str(Path(self.root.name) / "wizard")),
             patch.object(onboard, "ENV", env),
+            patch.object(onboard, "account", return_value=f.fake("/api/v1/account")["accounts"][0]),
+            patch.object(onboard.key_limits, "preauthorize", return_value=("dummy-public", {})),
             patch.object(onboard.owner_wallet, "change_api_key", m.change_api_key),
             patch.object(
                 onboard,

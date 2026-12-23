@@ -57,7 +57,10 @@ class TestTier(unittest.TestCase):
         self.client = Mock()
         self.enter(patch.object(o.owner_wallet, "sign_approve_integrator", self.client.sign_approve_integrator))
         self.client.change_api_key = self.enter(patch.object(o.owner_wallet, "change_api_key"))
-        self.permissions = self.enter(patch.object(o.key_limits, "configure"))
+        self.permissions = self.enter(patch.object(o, "check_policy"))
+        self.guard = self.enter(patch.object(o, "check_approval_key"))
+        self.pre = self.enter(patch.object(o.key_limits, "preauthorize", return_value=("public", {})))
+        self.checked = self.enter(patch.object(o.key_limits, "confirm"))
         self.client.create_auth_token_with_expiry.return_value = ("test-token", None)
         self.client.close = AsyncMock()
         self.client.check_client.return_value = None
@@ -128,6 +131,10 @@ class TestTier(unittest.TestCase):
         self.assertIn("volume quota remaining: 0", self.output.getvalue())
         self.client.sign_approve_integrator.assert_not_called()
 
+    def approve(self):
+        with patch.dict(os.environ, SPARKLING_FUND_ENV=str(self.root / "owner.env")):
+            asyncio.run(o.main(["--approve"]))
+
     def test_approval_keeps_tier(self):
         sdk = Mock()
         sdk.SignerClient.return_value = self.client
@@ -148,10 +155,10 @@ class TestTier(unittest.TestCase):
             patch.object(o, "saved", return_value=(INDEX, 100, "test-key")),
             patch.object(o, "account", side_effect=[{}, {}, {}, self.client_state, self.client_state]),
         ):
-            asyncio.run(o.main([]))
+            self.approve()
         self.client.send_tx.assert_awaited_once_with(tx_type=1, tx_info="fixture")
-        self.permissions.assert_called_once()
-        self.assertEqual(self.permissions.call_args.kwargs["owner"], "fixture")
+        self.permissions.assert_not_called()
+        self.guard.assert_called_once()
         kw = self.client.sign_approve_integrator.call_args.kwargs
         self.assertEqual((kw["api_key_index"], kw["nonce"]), (100, 7))
         with o.exclusive_slot(INDEX, 100) as (_, _, floor):
@@ -166,7 +173,7 @@ class TestTier(unittest.TestCase):
             ),
             (TEST_ID, TEST_FEE, TEST_FEE, 0, 0),
         )
-        self.assertIn("Ready.", self.output.getvalue())
+        self.assertIn("Разрешение подтверждено", self.output.getvalue())
 
     def test_parallel_limit_increase_blocks_signature(self):
         changed = dict(
@@ -183,7 +190,7 @@ class TestTier(unittest.TestCase):
             patch.object(o, "account", side_effect=[{}, changed]),
             self.assertRaisesRegex(SystemExit, "terms changed"),
         ):
-            asyncio.run(o.main([]))
+            self.approve()
         self.client.sign_approve_integrator.assert_not_called()
         self.client.send_tx.assert_not_called()
 
@@ -209,7 +216,7 @@ class TestTier(unittest.TestCase):
                     patch.object(o, "account", side_effect=[{}, {}, {}, self.client_state]),
                     self.assertRaises(SystemExit),
                 ):
-                    asyncio.run(o.main([]))
+                    self.approve()
                 with contextlib.closing(o.Ledger(INDEX, None)) as ledger:
                     self.assertEqual(ledger.load_pending(100)[1], 0)
                     self.assertEqual(ledger.pending(100), {"digest": 7})
@@ -227,7 +234,7 @@ class TestTier(unittest.TestCase):
             patch.object(o, "account", return_value={}),
             self.assertRaises(TimeoutError),
         ):
-            asyncio.run(o.main([]))
+            self.approve()
         with contextlib.closing(o.Ledger(INDEX, None)) as ledger:
             self.assertEqual(ledger.pending(100), {"digest": 7})
         with self.assertRaises(SystemExit), o.exclusive_slot(INDEX, 100):
@@ -252,7 +259,7 @@ class TestTier(unittest.TestCase):
                     patch.object(o, "account", return_value={}),
                     self.assertRaises(SystemExit),
                 ):
-                    asyncio.run(o.main([]))
+                    self.approve()
                 self.client.sign_approve_integrator.assert_not_called()
                 with contextlib.closing(o.Ledger(INDEX, None)) as ledger:
                     if reason == "pending":
@@ -288,6 +295,35 @@ class TestTier(unittest.TestCase):
         self.client.change_api_key.assert_not_called()
         self.assertFalse(o.ENV.exists())
 
+    def test_no_registration_when_preauthorization_fails(self):
+        self.pre.side_effect = SystemExit("restrictions not confirmed")
+        with (
+            patch("lighter.SignerClient", return_value=self.client),
+            patch("lighter.create_api_key", return_value=("fixture", "public", None)),
+            patch.object(o, "wallet", return_value=("fixture", INDEX)),
+            patch.object(o, "available_keys", return_value=dict(code=200, api_keys=[])),
+            self.assertRaisesRegex(SystemExit, "restrictions not confirmed"),
+        ):
+            asyncio.run(o.register())
+        self.client.change_api_key.assert_not_called()
+
+    def test_missing_approval_stops_before_creating_a_key(self):
+        with (
+            patch.object(o, "wallet", return_value=("fixture", INDEX)),
+            patch.object(o, "available_keys", return_value=dict(code=200, api_keys=[])),
+            patch.object(o, "account", return_value={}),
+            patch("lighter.create_api_key") as create,
+            self.assertRaisesRegex(SystemExit, "approve"),
+        ):
+            asyncio.run(o.register())
+        create.assert_not_called()
+        self.client.change_api_key.assert_not_called()
+
+    def test_owner_approval_requires_explicit_credentials(self):
+        with self.assertRaisesRegex(SystemExit, "approve"):
+            asyncio.run(o.main(["--approve"]))
+        self.client.sign_approve_integrator.assert_not_called()
+
     def test_registration_resumes_only_with_confirmation_and_same_pair(self):
         self.client.change_api_key.side_effect = [(None, "lost response"), (Mock(code=200), None)]
         with (
@@ -306,6 +342,8 @@ class TestTier(unittest.TestCase):
             self.confirm.return_value = str(INDEX)
             self.assertEqual(asyncio.run(o.register(pair))[0], pair)
             create.assert_called_once()
+            self.assertEqual(self.pre.call_count, 2)
+            self.checked.assert_called_once()
             self.assertEqual(
                 [x.kwargs["new_pubkey"] for x in self.client.change_api_key.await_args_list],
                 ["public", "public"],

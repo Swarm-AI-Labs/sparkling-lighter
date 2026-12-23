@@ -6,6 +6,9 @@ import sqlite3
 from websockets.exceptions import ConnectionClosedError
 import json
 import tempfile
+import time
+import key_limits
+from history import state_root
 import unittest
 from sparkling_terms import load
 
@@ -20,7 +23,20 @@ from sparkling_lighter import API, SignerClient, GroupOrder
 ACCOUNT, SLOT = 12345, 100
 
 
+PUBLIC = "ab" * 40
+LIMITS = dict(market_ids=[0], allowed_ips=["192.0.2.1"], valid_until=int(time.time()) + 86400, series=[])
+
+
+def seed_policy(root, slot=SLOT, limits=LIMITS):
+    folder = state_root(root)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (folder / f"policy-{ACCOUNT}-{slot}.sha256").write_text(key_limits.fingerprint(ACCOUNT, slot, PUBLIC, limits))
+
+
 def fake(path, **kw):
+    if path == "/api/v1/apikeys":
+        return dict(code=200, api_keys=[dict(account_index=ACCOUNT, api_key_index=kw["api_key_index"],
+                                              public_key=PUBLIC, restrictions=LIMITS.copy())])
     if path == "/api/v1/accountLimits":
         return dict(code=200, user_tier="plus")
     if path == "/api/v1/account":
@@ -117,6 +133,8 @@ class Trading(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.root = tempfile.TemporaryDirectory()
         self.addCleanup(self.root.cleanup)
+        for slot in range(SLOT, SLOT + 7):
+            seed_policy(self.root.name, slot)
         self.ws = Socket()
 
         def replace(name, **kw):
@@ -181,6 +199,52 @@ class Trading(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.ws.commands)
         await self.c.cancel_order(0, 55)
         self.assertEqual(self.ws.commands[0]["data"]["tx_info"]["Nonce"], 7)
+
+    async def test_unconfirmed_policy_declines_orders_but_keeps_cancellations(self):
+        for slot, change in enumerate((
+            {"market_ids": []}, {"allowed_ips": []}, {"valid_until": 0},
+            {"allowed_ips": ["192.0.2.99"]}, {"market_ids": [0, 1]}, {"series": [{"tag": "other"}]},
+        ), SLOT + 1):
+            with self.subTest(change=change):
+                def altered(path, **kw):
+                    data = fake(path, **kw)
+                    if path.endswith("/apikeys"):
+                        data["api_keys"][0]["restrictions"].update(change)
+                    return data
+                self.http.side_effect = altered
+                key, _, _ = lighter.create_api_key()
+                ws = Socket()
+                c = ws.client = SignerClient(url=API, account_index=ACCOUNT, api_private_keys={slot: key})
+                try:
+                    with patch("feed.connect", return_value=ws):
+                        await asyncio.wait_for(c.start([0], self.root.name), 3)
+                        self.assertFalse(c.trading_ready)
+                        with self.assertRaises(RuntimeError):
+                            await c.create_order(**self.order_params())
+                        await c.cancel_order(0, 7)
+                        self.assertEqual(len(ws.commands), 1)
+                finally:
+                    await c.close()
+
+    async def test_pin_bound_to_public_key_and_rechecked(self):
+        self.assertTrue(self.c.trading_ready)
+        def rotated(path, **kw):
+            data = fake(path, **kw)
+            if path.endswith("/apikeys"):
+                data["api_keys"][0]["public_key"] = "cd" * 40
+            return data
+        self.http.side_effect = rotated
+        await self.c._prepare()
+        self.assertFalse(self.c.trading_ready)
+        self.assertTrue(self.c.stream.cancel_only)
+
+    async def test_key_expiry_limits_active_session(self):
+        self.assertLess(self.c._verified[1], self.c.approval_expires_at_ms)
+        with patch("sparkling_lighter.time.time", return_value=LIMITS["valid_until"]):
+            self.assertFalse(self.c.trading_ready)
+            with self.assertRaises(RuntimeError):
+                self.c._fields([0], {})
+        self.assertFalse(self.ws.commands)
 
     async def test_unsigned_price_bounds_preserved(self):
         for price in (1, 2**31, 2**32 - 1):

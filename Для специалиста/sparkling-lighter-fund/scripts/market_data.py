@@ -16,7 +16,7 @@ MAX_BYTES = 2**21
 DECIMAL = re.compile(r"[0-9]{1,32}(?:\.[0-9]{1,32})?")
 
 
-class PublicSocket(connect):
+class NoRedirectSocket(connect):
     def process_redirect(self, exc):
         return exc
 
@@ -78,7 +78,7 @@ async def read_book(market, consume):
     if NETWORK != "mainnet" or type(market) is not int or not 0 <= market < 10**9:
         raise ValueError("Invalid public market")
     url = f"wss://{HOST}/v1/ws/book/lighter/{market}"
-    async with PublicSocket(
+    async with NoRedirectSocket(
         url, open_timeout=3, close_timeout=0.25, max_size=MAX_BYTES
     ) as socket:
         previous = None

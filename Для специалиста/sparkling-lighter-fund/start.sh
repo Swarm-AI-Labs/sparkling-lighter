@@ -16,10 +16,10 @@ case "${1-}" in
   '') mode=owner; [ -t 0 ] && [ -t 1 ] || die 'Откройте личный терминал владельца счёта.' ;;
   *) die 'Используйте sh start.sh [--testnet | --mainnet] [--prepare]' ;;
 esac
-python3 -c 'import sys; sys.exit(sys.version_info < (3,10))' 2>/dev/null || die 'Нужен Python 3.10 или новее.'
+python3 -I -c 'import sys; sys.exit(sys.version_info < (3,10))' 2>/dev/null || die 'Нужен Python 3.10 или новее.'
 python3 -B scripts/sparkling_terms.py
 py=scripts/.venv/bin/python
-if [ "$mode" = public ] || [ ! -x "$py" ] || ! (cat scripts/build.lock scripts/requirements.txt | cmp -s - scripts/.venv/fund-installed.txt); then
+if [ "$mode" = public ] || [ ! -x "$py" ] || ! (cat scripts/bootstrap_pip.py scripts/build.lock scripts/requirements.txt | cmp -s - scripts/.venv/fund-installed.txt); then
   printf '%s\n' 'Готовим Python и проверяем WebSocket без ключей…'
   (
     unset SPARKLING_FUND_ENV LIGHTER_ACCOUNT_INDEX LIGHTER_API_KEY_INDEX LIGHTER_API_PRIVATE_KEY

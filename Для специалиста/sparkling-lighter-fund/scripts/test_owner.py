@@ -197,3 +197,91 @@ class LimitsTests(unittest.TestCase):
                 self.configure(api, readonly=readonly)
             self.assertEqual(api.call_count, 1)
         self.sign.assert_not_called()
+
+    def test_pre_registration_rejects_failure_or_changed_slot(self):
+        for changed in (True, False):
+            api = Mock(return_value=dict(code=400))
+            before = Mock(side_effect=SystemExit if changed else None)
+            with patch.object(key_limits, "prompt_policy", return_value=self.limits), self.assertRaises(SystemExit):
+                key_limits.preauthorize(api, INDEX, SLOT, PUBLIC, self.owner.address, self.sign, before)
+            self.assertEqual(api.call_count, int(not changed))
+
+    def test_enrollment_needs_owner_and_rejects_drift(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as root, patch("builtins.print"), patch.object(time, "time", return_value=100):
+            args = Path(root), INDEX, SLOT, PUBLIC, self.limits
+            with self.assertRaises(ValueError):
+                key_limits.check_pin(*args)
+            with patch("builtins.input", return_value=""), self.assertRaises(SystemExit):
+                key_limits.check_pin(*args, enroll=True)
+            with patch("builtins.input", return_value="CONFIRM"):
+                key_limits.check_pin(*args, enroll=True)
+            key_limits.check_pin(*args)
+            with self.assertRaises(ValueError):
+                key_limits.check_pin(*args[:-1], {**self.limits, "valid_until": 200})
+
+    def test_private_and_public_websockets_refuse_redirects(self):
+        import feed
+        import market_data
+        from websockets.datastructures import Headers
+        from websockets.exceptions import InvalidStatus
+        from websockets.http11 import Response
+        for connection in (feed.connect, market_data.NoRedirectSocket):
+            for code in (301, 302, 307, 308):
+                err = InvalidStatus(Response(code, "Redirect", Headers({"Location": "wss://example.invalid/"})))
+                self.assertIs(connection("wss://example.org/").process_redirect(err), err)
+
+    def test_owner_policy_before_registration_and_authenticated_confirmation(self):
+        import asyncio
+        import os
+        from pathlib import Path
+        import tempfile
+        self.client.close = AsyncMock()
+        self.client.check_client.return_value = None
+        self.client.create_auth_token_with_expiry.return_value = ("fixture", None)
+        calls = []
+
+        def exchange(path, auth, **kwargs):
+            if path.endswith("/setApiKeyRestrictions"):
+                self.assertIsNone(auth)
+                self.assertEqual(kwargs["form"]["public_key"], PUBLIC)
+                calls.append("policy")
+                return dict(code=200)
+            self.assertTrue(path.endswith("/apikeys"))
+            self.assertEqual(auth, "fixture")
+            calls.append("verify")
+            return self.row(self.limits)
+
+        async def change(*args, **kwargs):
+            kwargs["before_send"]()
+            calls.append("register")
+            return Mock(code=200), None
+
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.dict(os.environ, SPARKLING_STATE_DIR=root),
+            patch.object(onboard, "ENV", Path(root) / "key.env"),
+            patch.object(onboard, "wallet", return_value=(self.owner.address, INDEX)),
+            patch.object(onboard, "account", return_value={}),
+            patch.object(onboard, "approval", return_value=None),
+            patch.object(onboard, "available_keys", return_value={"code": 200, "api_keys": []}),
+            patch.object(onboard, "free_slot", return_value=SLOT),
+            patch.object(onboard, "authed", side_effect=exchange),
+            patch.object(owner_wallet, "change_api_key", side_effect=change),
+            patch.object(owner_wallet, "sign", self.sign),
+            patch.object(key_limits, "prompt_policy", return_value=self.limits),
+            patch.object(lighter, "SignerClient", return_value=self.client),
+            patch.object(lighter, "create_api_key", return_value=("fixture", PUBLIC, None)),
+            patch("builtins.input", return_value=str(INDEX)),
+            patch.object(time, "sleep"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            os.environ.pop("SPARKLING_FUND_ENV", None)
+            asyncio.run(onboard.register())
+        self.assertEqual(calls, ["policy", "register", "verify"])
+
+    def test_approval_does_not_weaken_a_bot_key(self):
+        with patch.object(onboard, "authed", return_value=self.row(self.limits)) as api, self.assertRaises(SystemExit):
+            onboard.check_approval_key(self.client, INDEX, SLOT)
+        self.assertEqual(api.call_count, 1)
