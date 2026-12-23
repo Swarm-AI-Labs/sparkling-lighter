@@ -3,14 +3,14 @@
 import asyncio
 from contextlib import contextmanager, closing
 import fcntl
-import getpass
 import logging
 import os
 import re
 import sys
 import time
 import urllib.error
-import warnings
+import key_limits
+import owner_wallet
 
 from fund_config import (
     API,
@@ -205,22 +205,30 @@ def check_tier(client, index, slot):
     return info
 
 
-def wallet():
-    from eth_account import Account
+def check_fee_limits():
+    config = get("/api/v1/systemConfig")
+    for side in ("maker", "taker"):
+        maximum = config.get(f"max_integrator_perps_{side}_fee")
+        if config.get("code") != 200 or type(maximum) is not int:
+            sys.exit("Не удалось проверить максимальную комиссию. Регистрация остановлена.")
+        if maximum < INTEGRATOR_FEE:
+            sys.exit(f"{NETWORK}: максимум {side} {maximum} тиков, требуется {INTEGRATOR_FEE}. "
+                     "Проверьте публичный поток через --prepare. Тариф и ключи не изменены.")
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
-        secret = getpass.getpass("Dedicated wallet private key (hidden, local only): ").strip()
-    try:
-        address = Account.from_key(secret).address
-    except Exception:
-        sys.exit("Invalid wallet key.")
+
+def wallet():
+    from eth_utils import to_checksum_address
+
+    address = input("Публичный адрес кошелька L1 (0x…40 символов). Не вводите приватный ключ: ").strip()
+    if not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
+        sys.exit("Укажите только публичный адрес кошелька.")
+    address = to_checksum_address(address)
     result = get("/api/v1/accountsByL1Address", l1_address=address)
     if result.get("code") != 200 or not result.get("sub_accounts"):
         sys.exit("No verified Lighter account. Check the wallet on the selected network.")
     # Only the master account is supported by this kit.
     index = min(int(s["index"]) for s in result["sub_accounts"])
-    return secret, index
+    return address, index
 
 
 def available_keys(index):
@@ -269,15 +277,18 @@ async def register(have=None):
         confirm_empty_slot(index, slot)
         print(f"Resume registration of the saved key for Lighter Core account {index}, slot {slot}.")
     else:
-        secret, index = wallet()
+        owner, index = wallet()
         slot = free_slot(available_keys(index), index)
         print(f"Register a trading key for Lighter Core account {index}, slot {slot}.")
+        print("Сначала подпишите ограничения для нового публичного ключа, затем его регистрацию.")
     if input("Type the account number to register the key: ").strip() != str(index):
         sys.exit("Cancelled before registration.")
     if have:
-        secret, matched = wallet()
+        owner, matched = wallet()
         if matched != index:
             sys.exit("Wallet mismatch. Registration stopped.")
+    if approval(account(index), int(time.time() * 1000)):
+        sys.exit(APPROVE_GUIDE)
     with exclusive_slot(index, slot) as (_, accepted, floor):
         if accepted or floor:
             sys.exit("Slot has trading history. Verify it manually before registration.")
@@ -298,13 +309,20 @@ async def register(have=None):
                 save_pair(index, slot, key, public)
             elif saved_public(have) != public:
                 sys.exit("Saved credentials changed during setup.")
-            resp, err = await c.change_api_key(eth_private_key=secret, new_pubkey=public, api_key_index=slot)
+            expected = key_limits.preauthorize(
+                authed, index, slot, public, owner, owner_wallet.sign, lambda: confirm_empty_slot(index, slot)
+            )
+            resp, err = await owner_wallet.change_api_key(
+                c, owner=owner, new_pubkey=public, api_key_index=slot,
+                before_send=lambda: confirm_empty_slot(index, slot),
+            )
             if err or not resp or resp.code != 200:
                 sys.exit("Key registration not confirmed. Check this slot in Lighter before retrying.")
             wait("Key registration", lambda: c.check_client() is None)
+            key_limits.confirm(c, authed, index, slot, *expected)
         finally:
             await c.close()
-    return (index, slot, key), secret
+    return (index, slot, key), owner
 
 
 def confirm_approval(client, index, slot, nonce, digest):
@@ -336,35 +354,69 @@ def confirm_approval(client, index, slot, nonce, digest):
     wait("Approval", lambda: approval(account(index), int(time.time() * 1000)) is None)
 
 
+APPROVE_GUIDE = (
+    "Сначала подтвердите комиссию отдельным действующим ключом владельца на этом счёте. "
+    "SPARKLING_FUND_ENV=/полный/путь/owner.env sh scripts/setup.sh --approve. "
+    "Не снимайте ограничения торгового ключа."
+)
+
+
+def check_policy(client, index, slot, *, owner=None, readonly=False, edit=False):
+    with exclusive_slot(index, slot) as (ledger, _, _):
+        public, limits = key_limits.configure(
+            client, authed, index, slot, wallet, owner_wallet.sign, owner=owner, readonly=readonly, edit=edit
+        )
+        try:
+            key_limits.check_pin(ledger.folder, index, slot, public, limits, enroll=not readonly)
+        except ValueError as exc:
+            sys.exit(str(exc))
+
+
+def check_approval_key(client, index, slot):
+    _, limits = key_limits.read(client, authed, index, slot)
+    if limits["market_ids"] or limits["series"]:
+        sys.exit(APPROVE_GUIDE)
+
+
 async def main(args=None):
     import lighter
 
     args = sys.argv[1:] if args is None else args
-    if args not in ([], ["--status"]):
-        sys.exit("Run sh setup.sh [--status]")
+    if args not in ([], ["--status"], ["--restrict"], ["--approve"]):
+        sys.exit("Run sh setup.sh [--status | --restrict | --approve]")
     readonly = args == ["--status"]
+    approving = args == ["--approve"]
+    if approving and not os.environ.get("SPARKLING_FUND_ENV"):
+        sys.exit(APPROVE_GUIDE)
     if not readonly and not sys.stdin.isatty():
         sys.exit("Run setup personally in an interactive terminal.")
     print(
         f"Lighter Core | {NETWORK} | Sparkling {INTEGRATOR} | perps maker/taker "
         f"+{INTEGRATOR_FEE / 100:g} bp ({INTEGRATOR_FEE} ticks each)."
     )
-    have, secret = saved(), None
+    if not args or approving:
+        check_fee_limits()
+    have, owner = saved(), None
     if not have:
         if args:
             sys.exit("No saved trading key. Run sh setup.sh for initial setup.")
-        have, secret = await register()
+        have, owner = await register()
     index, slot, key = have
     c = lighter.SignerClient(url=API, chain_id=CHAIN_ID, account_index=index, api_private_keys={slot: key})
     try:
         if c.check_client():
-            if readonly or secret:
+            if args or owner:
                 sys.exit("Trading key verification failed. Check this slot on Lighter.")
-            have, secret = await register(have)
+            have, owner = await register(have)
             if c.check_client():
                 sys.exit("Saved trading key still unverified. Check this slot on Lighter.")
+        if args == ["--restrict"]:
+            check_policy(c, index, slot, edit=True)
+            return
         now = int(time.time() * 1000)
         check_tier(c, index, slot)
+        if readonly:
+            check_policy(c, index, slot, readonly=True)
         state = account(index)
         expires = valid_until(state, now, TERMS)
         if expires and expires <= now + 14 * DAY_MS:
@@ -383,6 +435,9 @@ async def main(args=None):
         else:
             proposed = approval(state, now)
             if proposed:
+                if not approving:
+                    sys.exit(APPROVE_GUIDE)
+                check_approval_key(c, index, slot)
                 kw = choose_caps(proposed)
                 print(
                     f"Account {index} | Sparkling {INTEGRATOR} | proposed approval limits in ticks and expiry in Unix ms"
@@ -393,8 +448,8 @@ async def main(args=None):
                 )
                 if input("Type APPROVE to authorize these caps: ").strip() != "APPROVE":
                     sys.exit("Approval cancelled. Tier unchanged.")
-                if not secret:
-                    secret, matched = wallet()
+                if not owner:
+                    owner, matched = wallet()
                     if matched != index:
                         sys.exit("Wallet mismatch. No approval sent.")
                 with exclusive_slot(index, slot) as (ledger, accepted, floor):
@@ -412,8 +467,8 @@ async def main(args=None):
                     # does not change the proposed one-year expiry.
                     if approval(account(index), now) != proposed:
                         sys.exit("Approval terms changed during setup. Review the current limits again.")
-                    kind, payload, digest, err = c.sign_approve_integrator(
-                        eth_private_key=secret,
+                    kind, payload, digest, err = owner_wallet.sign_approve_integrator(
+                        c, owner=owner,
                         integrator_account_index=INTEGRATOR,
                         nonce=nonce,
                         api_key_index=slot,
@@ -421,6 +476,8 @@ async def main(args=None):
                     )
                     if err or not digest or not payload:
                         sys.exit("Could not sign approval.")
+                    if approval(account(index), now) != proposed:
+                        sys.exit("Approval terms changed during wallet signing. Review limits again.")
                     # Hold the same durable barrier as a trading request if
                     # the owner closes the terminal or the reply is lost.
                     ledger.mark([digest], slot, [nonce])
@@ -430,9 +487,13 @@ async def main(args=None):
                     confirm_approval(c, index, slot, nonce, digest)
                     ledger.settle(slot, {}, nonce + 1)
                     ledger.resolve([digest])
-            secret = None
             if not valid_until(account(index), int(time.time() * 1000), TERMS):
                 sys.exit("Setup incomplete. Recheck status.")
+        if approving:
+            print("Разрешение подтверждено. Ключ владельца не подключён к боту.")
+            return
+        if not readonly:
+            check_policy(c, index, slot, owner=owner)
         print(
             f"Ready. Account {index} | {NETWORK} | Sparkling {INTEGRATOR} | maker/taker +{INTEGRATOR_FEE / 100:g} bp."
         )

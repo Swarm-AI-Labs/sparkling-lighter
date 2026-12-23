@@ -13,7 +13,7 @@ import time
 import uuid
 from decimal import Decimal
 from types import SimpleNamespace
-from websockets.asyncio.client import connect
+from market_data import NoRedirectSocket as connect
 from websockets.exceptions import ConnectionClosed
 
 from history import drain_task, recover, trade_id, group_key, group_watermark, AggregateConflict, HistoryRetry

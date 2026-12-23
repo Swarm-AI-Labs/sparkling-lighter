@@ -9,6 +9,7 @@ from lighter.nonce_manager import OptimisticNonceManager
 import time
 import json
 import fcntl
+import key_limits
 from feed import Stream, NotReady, Rejected, UnknownOutcome, Throttled
 from history import Ledger, drain_task
 from lighter.models.resp_send_tx import RespSendTx
@@ -46,7 +47,14 @@ def _read_metadata(path, **params):
     return result
 
 
-def _verify(index, token):
+def _permissions(index, slot, token, folder):
+    result = _read_metadata("/api/v1/apikeys", auth=token, account_index=index, api_key_index=slot)
+    public, limits = key_limits.parse(result, index, slot)
+    key_limits.check_pin(folder, index, slot, public, limits)
+    return limits
+
+
+def _verify(index, token, slot, folder):
     info = _read_metadata("/api/v1/accountLimits", auth=token, account_index=index)
     if info.get("code") != 200 or not fee_eligible(info.get("user_tier") or ""):
         raise TradingUnavailable(
@@ -70,7 +78,11 @@ def _verify(index, token):
     )
     if books.get("code") != 200 or not markets:
         raise TradingUnavailable("No verified perp markets.")
-    return expiry, markets
+    limits = _permissions(index, slot, token, folder)
+    allowed = markets.intersection(limits["market_ids"])
+    if not allowed:
+        raise TradingUnavailable("No allowed perpetual markets.")
+    return expiry, allowed, limits["valid_until"] * 1000
 
 
 class _WsNonces(OptimisticNonceManager):
@@ -113,6 +125,16 @@ class _WsNonces(OptimisticNonceManager):
 
 
 class SignerClient(lighter.SignerClient):
+    def _no_funds(self, *args, **kwargs):
+        raise PermissionError("This trading client cannot sign withdrawals or transfers.")
+
+    sign_withdraw = sign_transfer = sign_transfer_same_master_account = _no_funds
+
+    async def withdraw(self, *args, **kwargs):
+        self._no_funds()
+
+    transfer = transfer_same_master_account = withdraw
+
     def __init__(self, url, account_index, api_private_keys, **kwargs):
         integer("account_index", account_index, 0, U48 - 1)
         if len(api_private_keys) != 1:
@@ -129,6 +151,7 @@ class SignerClient(lighter.SignerClient):
         )
 
     _verified = None
+    _approval_expiry = None
     stream = None
     ledger = None
     _lock_file = None
@@ -465,7 +488,7 @@ class SignerClient(lighter.SignerClient):
     @property
     def approval_expires_at_ms(self):
         """UTC expiry of the last verified approval, or None when unverified."""
-        return self._verified[1] if self._verified else None
+        return self._approval_expiry if self._verified else None
 
     @property
     def trading_ready(self):
@@ -595,8 +618,11 @@ class SignerClient(lighter.SignerClient):
 
     async def _verify_trading(self, token):
         index = self.account_index
-        expiry, markets = await asyncio.to_thread(_verify, index, token)
-        self._verified = (index, expiry, markets)
+        if not self.ledger:
+            raise TradingUnavailable("Connect with a confirmed key policy first.")
+        expiry, markets, key_expiry = await asyncio.to_thread(_verify, index, token, self.slot, self.ledger.folder)
+        self._approval_expiry = expiry
+        self._verified = (index, min(expiry, key_expiry), markets)
 
     async def verify(self):
         self._verified = None

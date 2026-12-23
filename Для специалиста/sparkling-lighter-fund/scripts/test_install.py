@@ -2,6 +2,9 @@
 
 from pathlib import Path
 import re
+from unittest.mock import patch
+import io
+import bootstrap_pip
 import tempfile
 import unittest
 
@@ -18,6 +21,10 @@ class InstallerTests(unittest.TestCase):
                 (path / ("lighter-signer-" + name)).write_bytes(b"modified")
             with self.assertRaises(SystemExit):
                 verify(path)
+
+    def test_modified_installer_stops_before_execution(self):
+        with patch("urllib.request.urlopen", return_value=io.BytesIO(b"modified wheel")), self.assertRaises(SystemExit):
+            bootstrap_pip.checked_wheel()
 
     def test_build_and_runtime_are_locked(self):
         root = Path(__file__).parent
