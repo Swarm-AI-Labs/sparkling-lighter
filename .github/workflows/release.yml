@@ -1,0 +1,111 @@
+name: Release
+
+# A signed, annotated v* tag on main builds the client archive, its SHA-256 and a
+# build provenance attestation, and publishes them as a GitHub Release.
+# How to cut a release: docs/RELEASING.md
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  check-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Tag is annotated and its signature is verified
+        run: |
+          set -euo pipefail
+          ref=$(gh api "repos/$GH_REPO/git/ref/tags/$GITHUB_REF_NAME" --jq '"\(.object.type) \(.object.sha)"')
+          if [ "${ref% *}" != tag ]; then
+            echo "::error::$GITHUB_REF_NAME is a lightweight tag. Use git tag -s."
+            exit 1
+          fi
+          tag=$(gh api "repos/$GH_REPO/git/tags/${ref#* }" --jq '"\(.verification.verified) \(.verification.reason) \(.object.sha)"')
+          read -r verified reason commit <<<"$tag"
+          if [ "$verified" != true ]; then
+            echo "::error::The signature of $GITHUB_REF_NAME is not verified ($reason)."
+            exit 1
+          fi
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_REF_NAME points at $commit, this run is for $GITHUB_SHA."
+            exit 1
+          fi
+      - name: Tag sits on main
+        run: |
+          set -euo pipefail
+          status=$(gh api "repos/$GH_REPO/compare/main...$GITHUB_SHA" --jq .status)
+          if [ "$status" != identical ] && [ "$status" != behind ]; then
+            echo "::error::$GITHUB_REF_NAME is not on main ($status)."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Client pages link to the archive of this release
+        run: |
+          set -euo pipefail
+          url="https://github.com/$GH_REPO/releases/download/$GITHUB_REF_NAME/sparkling-lighter-${GITHUB_REF_NAME#v}.zip"
+          for page in README.md docs/sparkling-lighter.html; do
+            if ! grep -qF "$url" "$page"; then
+              echo "::error file=$page::$page does not link to $url"
+              exit 1
+            fi
+          done
+
+  test:
+    needs: check-tag
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  # Separate job: the write token is never in a job that runs third-party packages.
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the release
+      id-token: write # sign the attestation
+      attestations: write # store the attestation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the archive and its SHA-256
+        run: |
+          set -euo pipefail
+          name="sparkling-lighter-${GITHUB_REF_NAME#v}"
+          mkdir dist
+          git archive --format=zip --prefix="$name/" -o "dist/$name.zip" "$GITHUB_SHA"
+          cd dist
+          sha256sum "$name.zip" | tee "$name.zip.sha256" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*.zip
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          {
+            echo "SHA-256:"
+            echo
+            echo '```'
+            cat dist/*.sha256
+            echo '```'
+            echo
+            echo "Проверка архива: [README](https://github.com/$GH_REPO/blob/$GITHUB_REF_NAME/README.md#проверка-архива)"
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+            --title "Sparkling Connect ${GITHUB_REF_NAME#v}" --notes-file notes.md
