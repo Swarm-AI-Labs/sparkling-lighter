@@ -24,7 +24,8 @@ from sparkling_lighter import API, SignerClient, GroupOrder, TradingUnavailable,
 ACCOUNT, SLOT = 12345, 100
 
 
-PUBLIC = "ab" * 40
+PUBLIC = "ab" * 20  # an ECDSA key as Lighter shows it
+SCHNORR = "ab" * 40
 LIMITS = dict(market_ids=[0], allowed_ips=["192.0.2.1"], valid_until=int(time.time()) + 86400, series=[])
 
 
@@ -232,7 +233,7 @@ class Trading(unittest.IsolatedAsyncioTestCase):
         def rotated(path, **kw):
             data = fake(path, **kw)
             if path.endswith("/apikeys"):
-                data["api_keys"][0]["public_key"] = "cd" * 40
+                data["api_keys"][0]["public_key"] = "cd" * 20
             return data
         self.http.side_effect = rotated
         await self.c._prepare()
@@ -243,9 +244,9 @@ class Trading(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.c.trading_ready)
         late = dict(LIMITS, valid_until=key_limits.SCHNORR_END + 60 * 86400)
         for now, public, ready in (
-            (key_limits.SCHNORR_END - 60, PUBLIC, True),
-            (key_limits.SCHNORR_END, PUBLIC, False),
-            (key_limits.SCHNORR_END, "cd" * 20, True),
+            (key_limits.SCHNORR_END - 60, SCHNORR, True),
+            (key_limits.SCHNORR_END, SCHNORR, False),
+            (key_limits.SCHNORR_END, PUBLIC, True),
         ):
             with self.subTest(now=now, public=public), patch("sparkling_lighter.time.time", return_value=now), patch(
                 "sparkling_lighter._permissions", return_value=(public, late)
@@ -253,8 +254,8 @@ class Trading(unittest.IsolatedAsyncioTestCase):
                 warnings.simplefilter("always")
                 if ready:
                     expiry = _verify(ACCOUNT, "token", SLOT, None)[2]
-                    self.assertEqual(expiry // 1000, key_limits.SCHNORR_END if public == PUBLIC else late["valid_until"])
-                    self.assertEqual(bool(seen), public == PUBLIC)
+                    self.assertEqual(expiry // 1000, key_limits.SCHNORR_END if public == SCHNORR else late["valid_until"])
+                    self.assertEqual(bool(seen), public == SCHNORR)
                 else:
                     with self.assertRaises(TradingUnavailable):
                         _verify(ACCOUNT, "token", SLOT, None)
