@@ -10,6 +10,7 @@ import time
 import warnings
 import json
 import fcntl
+import inspect
 import key_limits
 from feed import Stream, NotReady, Rejected, UnknownOutcome, Throttled
 from history import Ledger, drain_task
@@ -28,6 +29,7 @@ from order_checks import (
 )
 
 from fund_config import API, ENV, credentials, request, valid_until
+from route import ROUTE_ENV, Route, check_service, route_credentials, service_status
 from onboard import fee_eligible, TERMS, INTEGRATOR, INTEGRATOR_FEE
 
 OURS = dict(
@@ -201,7 +203,7 @@ class SignerClient(lighter.SignerClient):
             ) from None
 
     def _blocked(self):
-        return bool(self.unresolved or self._refresh or self._wake.is_set())
+        return bool(self._outstanding or self._refresh or self._wake.is_set())
 
     async def _mark(self, hashes, nonces):
         await self.ledger.run(self.ledger.mark, hashes, self.slot, nonces, journal=True)
@@ -243,7 +245,7 @@ class SignerClient(lighter.SignerClient):
                 # Preserve the affected ACKs as unknown so the socket can reconnect
                 # and receive account_tx without making those nonces reusable.
                 affected = {h: n for h, n in self._accepted.items() if n >= nonce}
-                pending = self.unresolved
+                pending = self._outstanding
                 if nonce not in affected.values() and nonce not in pending.values():
                     raise NotReady("Server nonce behind acknowledged submissions")
                 await self._quarantine(affected)
@@ -272,10 +274,10 @@ class SignerClient(lighter.SignerClient):
     def _on_tx(self, tx):
         # The reader must not await the submission lock: it also delivers RPC replies.
         h = tx["hash"]
-        if h not in self._accepted and h not in self.unresolved:
+        if h not in self._accepted and h not in self._outstanding:
             return
         # Block a new reservation immediately, even before the worker gets the lock.
-        n = self._accepted.get(h, self.unresolved.get(h))
+        n = self._accepted.get(h, self._outstanding.get(h))
         if not self._matches(tx, h, n) or h in self._refused:
             # Cache eviction, a second event or reconnect cannot erase this
             # identity conflict before the reconciliation worker sees it.
@@ -284,7 +286,7 @@ class SignerClient(lighter.SignerClient):
         elif self._terminal(tx, h, n):
             if tx["status"] == 2:
                 self._floor = max(self._floor, n + 1)
-                if h in self._accepted and h not in self.unresolved and not self._refresh:
+                if h in self._accepted and h not in self._outstanding and not self._refresh:
                     # Execution consumes all earlier numbers for this key. Persist
                     # the checkpoint with the next ACK. Until then the durable
                     # accepted row forces reconciliation after a process restart.
@@ -339,7 +341,7 @@ class SignerClient(lighter.SignerClient):
 
     async def _quarantine(self, affected):
         """Move ACKs and their dependent nonces back to the durable lookup queue."""
-        pending = self.unresolved
+        pending = self._outstanding
         missing = {h: n for h, n in affected.items() if h not in pending}
         if missing:
             await self._mark(missing, missing.values())
@@ -397,19 +399,19 @@ class SignerClient(lighter.SignerClient):
     async def _clear_unsent(self):
         # Only the path before stream.rpc can establish non-delivery. Never
         # reconstruct this evidence from a missing venue receipt on restart.
-        self._unsent.intersection_update(self.unresolved)
+        self._unsent.intersection_update(self._outstanding)
         if self._unsent:
             collisions = self._unsent.intersection(self.stream.txs) | self._unsent.intersection(
                 self._conflicts
             )
             for h in collisions:
-                self._conflicts[h] = self.unresolved[h]
+                self._conflicts[h] = self._outstanding[h]
             safe = self._unsent - collisions
             if safe:
                 try:
                     await self._resolve(safe)
                 finally:
-                    self._unsent.intersection_update(self.unresolved)
+                    self._unsent.intersection_update(self._outstanding)
             self._unsent.clear()
 
     async def reconcile_pending(self, *, lookup=False):
@@ -429,11 +431,11 @@ class SignerClient(lighter.SignerClient):
                 if self._terminal(tx, h, n) and tx["status"] == 2:
                     self._floor = max(self._floor, n + 1)
                     del self._accepted[h]
-            if not self.unresolved and not self._refresh:
+            if not self._outstanding and not self._refresh:
                 return True
             token = self._auth_token()
             while True:
-                pending = self.unresolved
+                pending = self._outstanding
                 refused = bool(pending and self._refused == set(pending))
                 if refused and (
                     self._refused.intersection(self.stream.txs) or self._refused.intersection(self._conflicts)
@@ -515,6 +517,11 @@ class SignerClient(lighter.SignerClient):
 
     @property
     def unresolved(self):
+        return self._outstanding
+
+    @property
+    def _outstanding(self):
+        """Transactions this client signed itself."""
         if self.ledger is None:
             return getattr(self, "_closed_pending", {}).copy()
         return {**self._settling, **self.ledger.outstanding()}
@@ -523,7 +530,7 @@ class SignerClient(lighter.SignerClient):
         """Hash-indexed outcomes retained across automatic settlement and restart."""
         async with self._submission_lock:
             results = await self.ledger.run(self.ledger.interruptions, self.slot, journal=True)
-            for h in self.unresolved.keys() & results.keys():
+            for h in self._outstanding.keys() & results.keys():
                 results[h]["outcome"] = None
             return results
 
@@ -531,7 +538,7 @@ class SignerClient(lighter.SignerClient):
         """Forget observed outcomes only. Never releases a pending nonce."""
         hashes = tuple(hashes)
         async with self._submission_lock:
-            if set(hashes).intersection(self.unresolved):
+            if set(hashes).intersection(self._outstanding):
                 raise UnknownOutcome("Reconcile pending operations first")
             await self.ledger.run(self.ledger.forget, self.slot, hashes, journal=True)
 
@@ -566,7 +573,7 @@ class SignerClient(lighter.SignerClient):
 
     async def acknowledge_reconciled(self, hashes):
         """Operator-only. Call after independent reconciliation, then close and reconnect."""
-        if not hashes or set(hashes) != set(self.unresolved):
+        if not hashes or set(hashes) != set(self._outstanding):
             raise ValueError("Specify every reconciled hash for this slot")
         if self._submission_lock.locked():
             raise RuntimeError("Wait for in-flight transactions to finish")
@@ -597,7 +604,7 @@ class SignerClient(lighter.SignerClient):
                     )
                 if getattr(self, "_failed_acks", None):
                     await self._quarantine_failed_acks()
-                self._closed_pending = self.unresolved
+                self._closed_pending = self._outstanding
                 try:
                     await self.ledger.run(self.ledger.close)
                 finally:
@@ -766,7 +773,7 @@ class SignerClient(lighter.SignerClient):
                     raise NotReady("Approval or market data changed during journal write")
             except BaseException as failure:
                 self._reset_nonce(self._next)
-                self._unsent.update(set(hashes).intersection(self.unresolved))
+                self._unsent.update(set(hashes).intersection(self._outstanding))
                 try:
                     await self._clear_unsent()
                 except sqlite3.Error:
@@ -835,15 +842,191 @@ class SignerClient(lighter.SignerClient):
             return response
 
 
-async def connect(env_file=ENV, *, markets=(), state_dir=None, cancel_only=False, market_data="auto"):
-    """Return a verified signer. Reuse it across orders and close it on shutdown."""
+GROUPS = {
+    lighter.SignerClient.GROUPING_TYPE_ONE_TRIGGERS_THE_OTHER: "oto",
+    lighter.SignerClient.GROUPING_TYPE_ONE_CANCELS_THE_OTHER: "oco",
+    lighter.SignerClient.GROUPING_TYPE_ONE_TRIGGERS_A_ONE_CANCELS_THE_OTHER: "otoco",
+}
+
+
+def _order(p):
+    order = dict(
+        market=p["market_index"], clientOrderIndex=p["client_order_index"], baseAmount=p["base_amount"],
+        price=p["price"], isAsk=bool(p["is_ask"]), orderType=p["order_type"], timeInForce=p["time_in_force"],
+        reduceOnly=bool(p["reduce_only"]), triggerPrice=p["trigger_price"],
+    )
+    return order if p["order_expiry"] == -1 else {**order, "orderExpiry": p["order_expiry"]}
+
+
+def _routed(name):
+    """The SDK method with the same arguments, sent through Sparkling. Returns (None, response, None)."""
+    sdk_method = getattr(lighter.SignerClient, name)
+    call = inspect.signature(sdk_method)
+
+    async def send(self, *args, **kwargs):
+        bound = call.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        p = dict(bound.arguments)
+        del p["self"]
+        for field, default in (("nonce", -1), ("api_key_index", 255), ("skip_nonce", 0),
+                               ("self_trade_behavior_mode", 0), ("self_trade_equality_mode", 0)):
+            if p.pop(field, default) != default:
+                raise ValueError(f"Sparkling sets {field}. Leave it out.")
+        return None, await getattr(self, "_" + name)(p), None
+
+    send.__name__, send.__doc__ = name, sdk_method.__doc__
+    return send
+
+
+class RoutedClient(SignerClient):
+    """Orders go through Sparkling. Account data, fills and books are read with the client's own key."""
+
+    route = None
+
+    async def start_route(self, url, token):
+        check_service(await asyncio.to_thread(service_status, url, token), self.account_index)
+        self.route = Route(url, token, self.ledger.folder / f"route-{self.account_index}.json")
+        await self.route.start()
+
+    @property
+    def trading_ready(self):
+        return bool(super().trading_ready and self.route and self.route.ready.is_set() and not self.route.unresolved)
+
+    @property
+    def unresolved(self):
+        return {**super().unresolved, **(self.route.unresolved if self.route else {})}
+
+    def _blocked(self):
+        return bool(super()._blocked() or (self.route and self.route.unresolved))
+
+    async def reconcile_pending(self, *, lookup=False):
+        """True when nothing is unresolved. `route_outcomes` keeps what became of each settled request."""
+        self.route_outcomes = {**getattr(self, "route_outcomes", {}), **await self.route.reconcile()}
+        return await super().reconcile_pending(lookup=lookup) and not self.route.unresolved
+
+    async def close(self):
+        if self.route:
+            await self.route.close()
+        await super().close()
+
+    def _direct_only(self, *args, **kwargs):
+        raise RuntimeError('Signing here needs connect(route="direct").')
+
+    sign_create_order = sign_modify_order = sign_create_grouped_orders = _direct_only
+    sign_cancel_order = sign_cancel_all_orders = _direct_only
+
+    async def send_tx(self, tx_type, tx_info):
+        self._direct_only()
+
+    async def send_tx_batch(self, tx_types, tx_infos):
+        self._direct_only()
+
+    async def send_ops(self, ops):
+        """1 to 15 operations of the service in one Lighter batch: all are accepted, or none."""
+        ops = list(ops)
+        if not self.route:
+            raise NotReady("Use await connect() before trading")
+        cancels = bool(ops) and all(op["op"] == "cancel" for op in ops)
+        # Added margin only lowers risk: the service takes it while new orders are closed.
+        if not all(op["op"] == "cancel" or (op["op"] == "margin" and op.get("direction") == "add") for op in ops):
+            self._fields([o["market"] for op in ops for o in op.get("orders", [op])], {})
+        ids = [o["clientOrderIndex"] for op in ops for o in op.get("orders", [op]) if "clientOrderIndex" in o]
+        note = dict(kinds=[op["op"] for op in ops], client_order_indices=ids)
+        return self._response(await self.route.send(dict(type="orders", ops=ops), repeatable=cancels, note=note))
+
+    @staticmethod
+    def _response(data):
+        hashes = data.get("hashes") or []
+        return RespSendTx(
+            code=200, message=data.get("outcome"), tx_hash=hashes[-1] if hashes else "",
+            predicted_execution_time_ms=0, # -1: not reported. 0 would read as an exhausted quota.
+            volume_quota_remaining=data["quotaRemaining"] if type(data.get("quotaRemaining")) is int else -1,
+            additional_properties={"hashes": hashes},
+        )
+
+    async def _create_order(self, p):
+        self._fields([p["market_index"]], {k: p[k] for k in OURS})
+        return await self.send_ops([dict(op="create", **_order(p))])
+
+    async def _modify_order(self, p):
+        self._fields([p["market_index"]], {k: p[k] for k in OURS})
+        if p.get("order_version"):
+            raise ValueError("Sparkling does not take order_version.")
+        return await self.send_ops([dict(
+            op="modify", market=p["market_index"], orderIndex=str(p["order_index"]),
+            baseAmount=p["base_amount"], price=p["price"], triggerPrice=p["trigger_price"],
+        )])
+
+    async def _create_grouped_orders(self, p):
+        if not all(isinstance(o, GroupOrder) for o in p["orders"]):
+            raise ValueError("Use GroupOrder for every element")
+        orders = [_order(vars(o)) for o in p["orders"]]
+        self._fields([o["market"] for o in orders], {k: p[k] for k in OURS})
+        if p["grouping_type"] not in GROUPS:
+            raise ValueError("Unknown grouping type")
+        return await self.send_ops([dict(op="group", type=GROUPS[p["grouping_type"]], orders=orders)])
+
+    async def _cancel_order(self, p):
+        return await self.send_ops([dict(op="cancel", market=p["market_index"], orderIndex=str(p["order_index"]))])
+
+    async def _cancel_all_orders(self, p):
+        if p["time_in_force"] != self.CANCEL_ALL_TIF_IMMEDIATE or p["cancel_all_market_index"] == 255:
+            raise ValueError("Cancel one market at once: set cancel_all_market_index. For a timer use dead_man().")
+        if not self.route:
+            raise NotReady("Use await connect() before trading")
+        body = {"type": "cancel-all", "market": p["cancel_all_market_index"]}
+        return self._response(await self.route.send(body, repeatable=True))
+
+    async def _update_leverage(self, p):
+        mode = {self.CROSS_MARGIN_MODE: "cross", self.ISOLATED_MARGIN_MODE: "isolated"}[p["margin_mode"]]
+        return await self.send_ops([dict(
+            op="leverage", market=p["market_index"], fraction=int(10_000 / p["leverage"]), marginMode=mode)])
+
+    async def _update_margin(self, p):
+        side = {self.ISOLATED_MARGIN_ADD_COLLATERAL: "add", self.ISOLATED_MARGIN_REMOVE_COLLATERAL: "remove"}
+        return await self.send_ops([dict(
+            op="margin", market=p["market_index"], usdcAmount=int(p["usdc_amount"] * self.USDC_TICKER_SCALE),
+            direction=side[p["direction"]])])
+
+    create_order = _routed("create_order")
+    modify_order = _routed("modify_order")
+    create_grouped_orders = _routed("create_grouped_orders")
+    cancel_order = _routed("cancel_order")
+    cancel_all_orders = _routed("cancel_all_orders")
+    update_leverage = _routed("update_leverage")
+    update_margin = _routed("update_margin")
+
+    async def dead_man(self, timeout_ms, markets=None):
+        """Sparkling cancels every order on these markets unless this is called again in time. 0 turns it off.
+
+        The timer lives in the memory of the service: a restart there forgets it."""
+        body = {"type": "dead-man", "timeoutMs": timeout_ms}
+        return await self.route.send(body if markets is None else {**body, "markets": list(markets)}, repeatable=True)
+
+
+async def connect(
+    env_file=ENV, *, markets=(), state_dir=None, cancel_only=False, market_data="auto", route="sparkling", route_file=None
+):
+    """Return a verified client. Reuse it across orders and close it on shutdown.
+
+    route="sparkling": orders go through Sparkling's service with your token.
+    route="direct": this process signs and sends them to Lighter. The route never changes by itself.
+    cancel_only=True is always direct: it is there for when the service is not.
+    """
+    if route not in ("sparkling", "direct"):
+        raise ValueError('route must be "sparkling" or "direct"')
+    routed = route == "sparkling" and not cancel_only
+    link = route_credentials(route_file) if routed else None
     saved = credentials(env_file)
     if not saved:
         raise RuntimeError("Run setup.sh first.")
     index, slot, key = saved
-    client = SignerClient(url=API, account_index=index, api_private_keys={slot: key})
+    kind = RoutedClient if routed else SignerClient
+    client = kind(url=API, account_index=index, api_private_keys={slot: key})
     try:
         await client.start(markets, state_dir, cancel_only=cancel_only, market_data=market_data)
+        if routed:
+            await client.start_route(*link)
     except BaseException:
         await client.close()
         raise
@@ -851,7 +1034,8 @@ async def connect(env_file=ENV, *, markets=(), state_dir=None, cancel_only=False
 
 
 async def _check():
-    client = await connect()
+    route = "sparkling" if ROUTE_ENV.exists() else "direct"
+    client = await connect(route=route)
     try:
         if client.unresolved:
             raise UnknownOutcome("Outstanding transactions")
@@ -863,7 +1047,7 @@ async def _check():
                 )
             raise NotReady("Cancellation only. Check account and approval.")
         print(
-            f"Verified | WebSocket ready | account {client.account_index} | {NETWORK} | Sparkling {INTEGRATOR} | maker/taker {INTEGRATOR_FEE} ticks"
+            f"Verified | WebSocket ready | account {client.account_index} | {NETWORK} | route {route} | Sparkling {INTEGRATOR} | maker/taker {INTEGRATOR_FEE} ticks"
         )
     finally:
         await client.close()
