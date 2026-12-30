@@ -18,7 +18,7 @@ locked_install() {
     --only-binary=:all: "$@"
 }
 if ! installed || [ "${1-}" = "--prepare" ]; then
-  python3 -I -c 'import sys; sys.exit(sys.version_info < (3,10))' || { echo "Use Python 3.10+"; exit 1; }
+  python3 -I -c 'import sys; sys.exit(not (3,10) <= sys.version_info[:2] <= (3,14))' || { echo "Use Python 3.10 to 3.14"; exit 1; }
   [ -x "$py" ] || python3 -I -m venv --without-pip .venv
   : > "$marker"
   "$py" -I bootstrap_pip.py
