@@ -9,7 +9,7 @@ from pathlib import Path
 
 from sparkling_terms import API, NETWORK
 
-UA = {"user-agent": "sparkling-lighter-fund/1.10.0"}
+UA = {"user-agent": "sparkling-lighter-fund/2.0.0"}
 ENV = Path(
     os.environ.get("SPARKLING_FUND_ENV") or f"~/.config/sparkling-lighter-fund/{NETWORK}.env"
 ).expanduser()

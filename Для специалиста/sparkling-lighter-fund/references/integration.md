@@ -1,4 +1,4 @@
-# Интеграция Python-бота · 1.10.0
+# Интеграция Python-бота · 2.0.0
 
 Перед запуском установите `SPARKLING_NETWORK=testnet` или `SPARKLING_NETWORK=mainnet`. Убедитесь, что имя сети в JSON и в файле ключа совпадает. [Условия и настройка](spec.md). Для обновления остановите все процессы старой версии на счёте. Сохраните путь к журналам. Получите оригинальный профиль версии 1.8. Сохраните существующий ключ и проверьте его сеть по инструкции в README.
 
@@ -19,6 +19,40 @@ sh start.sh --testnet --prepare
 sh scripts/setup.sh --status
 scripts/.venv/bin/python -B scripts/sparkling_lighter.py
 ```
+
+## Маршрут Sparkling
+
+`connect()` по умолчанию отправляет заявки через сервер Sparkling. Методы и аргументы те же, что в SDK. Счёт, исполнения и стаканы клиент читает сам, своим ключом.
+
+1. Создайте для Sparkling отдельный ключ. Задайте `SPARKLING_FUND_ENV` с путём к новому файлу и запустите `sh start.sh --mainnet`. В список IP внесите адреса сервера Sparkling и компьютера настройки. Номер ключа от 4 до 254.
+2. Передайте файл ключа Sparkling по согласованному защищённому каналу. Sparkling хранит этот ключ. Сами им не торгуйте: второй отправитель собьёт nonce.
+3. Сохраните токен от Sparkling командой `sh scripts/setup.sh --token`. Он попадёт в `~/.config/sparkling-lighter-fund/<сеть>-route.env` с правами 600. Другой путь задаёт `SPARKLING_ROUTE_ENV`.
+4. Вызовите `client = await connect(markets=[market])`. Клиент сверит счёт токена и ставку на фьючерсах. При расхождении он не подключится.
+
+```python
+tx, response, error = await client.create_order(
+    market_index=market, client_order_index=client_id, base_amount=amount, price=limit,
+    is_ask=False, order_type=client.ORDER_TYPE_LIMIT,
+    time_in_force=client.ORDER_TIME_IN_FORCE_POST_ONLY)
+```
+
+Отличия от прямого маршрута:
+
+- `tx` всегда `None`. Хеши пакета лежат в `response.additional_properties["hashes"]`. `volume_quota_remaining` равно -1, если остаток не сообщён.
+- `nonce`, `api_key_index`, комиссию и режим self-trade ставит сервер. Методы `sign_*`, `send_tx` и `send_tx_batch` закрыты. Для пакета есть `await client.send_ops([...])`, от 1 до 15 операций в формате сервера.
+- В `create_grouped_orders` дайте каждой заявке свой `client_order_index` от 1.
+- `cancel_all_orders` снимает заявки одного рынка: укажите `cancel_all_market_index`. Для таймера есть `await client.dead_man(timeout_ms, markets)`. Он живёт в памяти сервера и пропадает при перезапуске.
+
+| Исключение | Что произошло | Что делать |
+|---|---|---|
+| `Rejected` | Lighter отклонил весь пакет, причина в `code` | Исправить заявку |
+| `route.Busy` | Заявка не отправлена | Можно повторить |
+| `route.RouteClosed` | Новые заявки закрыты, причина в `reason` | Отмены работают. При `key_expired` и `ip_not_allowed` отменяйте своим ключом |
+| `UnknownOutcome` | Заявка может исполниться | **Не повторять**, вызвать `reconcile_pending()` |
+
+Неизвестные заявки записываются на диск до отправки и переживают перезапуск. Пока они есть в `client.unresolved`, новые заявки закрыты, отмены открыты. `await client.reconcile_pending()` сверяет их по хешам, итог в `client.route_outcomes`: `executed`, `failed`, `expired` (уже не исполнится) или `check`. При `check` найдите заявку по `client_order_index`. Без хеша ответ появится через 12 минут: до этого заявка ещё может пройти. Отмену по номеру заявки после `UnknownOutcome` повторите.
+
+Запасной ключ открывайте через `connect(env_file=reserve_path, cancel_only=True)`. Этот режим всегда прямой и не зависит от Sparkling. Для прямой торговли вызовите `connect(markets=[market], route="direct")`. Разделы ниже о подписях, nonce и отправке относятся к прямому маршруту.
 
 ## Источник стакана
 
