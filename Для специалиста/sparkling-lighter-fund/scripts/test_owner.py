@@ -1,7 +1,10 @@
 """Ephemeral wallets and local fixtures only. No account or transaction reaches a venue."""
+import asyncio
 import contextlib
 import io
 import json
+from pathlib import Path
+import tempfile
 import threading
 import time
 import unittest
@@ -19,7 +22,9 @@ from sparkling_lighter import SignerClient
 from sparkling_terms import API, CHAIN_ID
 
 INDEX, SLOT = 12345, 103
-PUBLIC = "ab" * 40
+PUBLIC = "02" + "ab" * 32
+SCHNORR = "ab" * 40
+ADDRESS = key_limits.registered_as(PUBLIC)
 
 
 def signature(wallet, message):
@@ -42,7 +47,7 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
             return owner_wallet.verify_signature(address, message, signature(wallet, message))
 
         async def submit(tx_type, tx_info):
-            self.assertEqual(tx_type, 8)
+            self.assertEqual(tx_type, 54)
             self.assertTrue(seen[0].startswith("Register Lighter Account"))
             self.assertIn(public, seen[0])
             self.assertEqual(json.loads(tx_info)["L1Sig"], signature(wallet, seen[0]))
@@ -55,6 +60,7 @@ class OwnerTests(unittest.IsolatedAsyncioTestCase):
             kind, payload, digest, err = owner_wallet.sign_approve_integrator(
                 client, wallet.address, 3333, 7, SLOT, 50, 50, 0, 0, int(time.time() * 1000) + 86400000,
             )
+        client.send_tx.assert_awaited_once()
         self.assertTrue(seen[1].startswith("Approve Integrator"))
         self.assertIn(f"chainId: 0x{CHAIN_ID:016x}", seen[1])
         self.assertEqual(json.loads(payload)["L1Sig"], signature(wallet, seen[1]))
@@ -137,7 +143,7 @@ class LimitsTests(unittest.TestCase):
 
     def row(self, limits):
         return dict(code=200, api_keys=[dict(account_index=INDEX, api_key_index=SLOT,
-                                            public_key="0x" + PUBLIC, restrictions=limits)])
+                                            public_key="0x" + ADDRESS, key_type=1, restrictions=limits)])
 
     def test_invalid_or_missing_limits(self):
         for args in [("", "192.0.2.1", "1"), ("0", "", "2"), ("1", "192.0.2.1/24", "3"),
@@ -172,7 +178,7 @@ class LimitsTests(unittest.TestCase):
                                 self.row(self.empty), self.row(self.limits)])
         self.configure(api)
         self.assertEqual(api.call_args_list[2].args, ("/api/v1/setApiKeyRestrictions", None))
-        self.assertEqual(api.call_args_list[2].kwargs["form"]["public_key"], PUBLIC)
+        self.assertEqual(api.call_args_list[2].kwargs["form"]["public_key"], ADDRESS)
         self.assertEqual(api.call_count, 5)
 
     def test_divergence_does_not_report_success(self):
@@ -285,3 +291,72 @@ class LimitsTests(unittest.TestCase):
         with patch.object(onboard, "authed", return_value=self.row(self.limits)) as api, self.assertRaises(SystemExit):
             onboard.check_approval_key(self.client, INDEX, SLOT)
         self.assertEqual(api.call_count, 1)
+
+    def test_schnorr_and_ecdsa_records_are_told_apart(self):
+        for public, kind in ((SCHNORR, 0), (ADDRESS, 1)):
+            row = self.row(self.limits)
+            row["api_keys"][0].update(public_key=public, key_type=kind)
+            self.assertEqual(key_limits.parse(row, INDEX, SLOT)[0], public)
+            row["api_keys"][0]["key_type"] = 1 - kind
+            with self.assertRaises(ValueError):
+                key_limits.parse(row, INDEX, SLOT)
+
+    def test_registered_address_matches_the_native_library(self):
+        # The library compares this same address with /apikeys in check_client().
+        key, public, _ = lighter.create_api_key()
+        self.assertEqual(len(public.removeprefix("0x")), 66)
+        point = Account.from_key(key)._key_obj.public_key
+        self.assertEqual(point.to_compressed_bytes().hex(), public.lower().removeprefix("0x"))
+        # A wallet address of the same key must differ: Lighter prefixes the hash.
+        self.assertNotEqual(key_limits.registered_as(public.lower().removeprefix("0x")),
+                            point.to_address().removeprefix("0x"))
+
+    def test_schnorr_key_cannot_be_registered(self):
+        post = Mock()
+        with self.assertRaises(SystemExit):
+            key_limits.preauthorize(post, INDEX, SLOT, SCHNORR, self.owner.address, self.sign, Mock(), self.limits)
+        post.assert_not_called()
+
+    def rotation(self, root, public, answer="SAME"):
+        """Rotate slot 100 whose key is `public`. Returns the saved policy, the register mock and the output."""
+        old, new = Mock(), Mock()
+        old.create_auth_token_with_expiry.return_value = ("fixture", None)
+        new.check_client.return_value = None
+        new.close = AsyncMock()
+        limits = {**self.limits, "valid_until": int(time.time()) + 86400}
+        row = self.row(limits)
+        row["api_keys"][0].update(public_key=public, api_key_index=100, key_type=int(len(public) == 40))
+        register = AsyncMock(return_value=((INDEX, SLOT, "fixture"), self.owner.address))
+        out = io.StringIO()
+        with (
+            patch.object(onboard, "ENV", Path(root) / "mainnet.env"),
+            patch.object(onboard, "authed", return_value=row),
+            patch.object(onboard, "register", register),
+            patch.object(onboard, "check_policy") as policy,
+            patch.object(lighter, "SignerClient", return_value=new),
+            patch("builtins.input", return_value=answer),
+            contextlib.redirect_stdout(out),
+        ):
+            asyncio.run(onboard.rotate(old, INDEX, 100))
+        return policy, register, out.getvalue(), limits
+
+    def test_rotation_keeps_limits_and_the_old_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            policy, register, out, limits = self.rotation(root, SCHNORR)
+            kwargs = register.call_args.kwargs
+            self.assertEqual(kwargs["path"], Path(root) / "mainnet-ecdsa.env")
+            self.assertEqual(kwargs["replacing"], INDEX)
+            self.assertTrue(key_limits.same_policy(kwargs["limits"], limits))
+            self.assertEqual(policy.call_args.args[1:], (INDEX, SLOT))
+            self.assertIn("mainnet-ecdsa.env", out)
+            self.assertNotIn("fixture", out)
+            self.assertEqual(list(Path(root).iterdir()), [])
+            _, register, _, _ = self.rotation(root, SCHNORR, "LIMIT")
+            self.assertIsNone(register.call_args.kwargs["limits"])
+            with self.assertRaises(SystemExit):
+                self.rotation(root, SCHNORR, "")
+
+    def test_rotation_of_an_ecdsa_key_does_nothing(self):
+        with tempfile.TemporaryDirectory() as root:
+            _, register, _, _ = self.rotation(root, ADDRESS)
+        register.assert_not_called()

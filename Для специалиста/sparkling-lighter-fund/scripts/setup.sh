@@ -5,8 +5,8 @@ cd "$(dirname "$0")"
 unset PYTHONPATH PYTHONHOME
 export PYTHONNOUSERSITE=1 PIP_CONFIG_FILE=/dev/null
 case "${1-}" in
-  ""|--status|--approve|--restrict|--prepare|--backfill|--repair-aggregates) ;;
-  *) echo "Usage: sh setup.sh [--prepare | --status | --restrict | --backfill | --repair-aggregates]"; exit 2 ;;
+  ""|--status|--approve|--restrict|--rotate|--prepare|--backfill|--repair-aggregates) ;;
+  *) echo "Usage: sh setup.sh [--prepare | --status | --approve | --restrict | --rotate | --backfill | --repair-aggregates]"; exit 2 ;;
 esac
 [ "$#" -le 1 ] || exit 2
 py=.venv/bin/python
@@ -18,7 +18,7 @@ locked_install() {
     --only-binary=:all: "$@"
 }
 if ! installed || [ "${1-}" = "--prepare" ]; then
-  python3 -I -c 'import sys; sys.exit(sys.version_info < (3,10))' || { echo "Use Python 3.10+"; exit 1; }
+  python3 -I -c 'import sys; sys.exit(not (3,10) <= sys.version_info[:2] <= (3,14))' || { echo "Use Python 3.10 to 3.14"; exit 1; }
   [ -x "$py" ] || python3 -I -m venv --without-pip .venv
   : > "$marker"
   "$py" -I bootstrap_pip.py

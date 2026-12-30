@@ -1,6 +1,6 @@
 # Runtime lock. Use setup.sh --prepare to install the pinned build backend first.
-lighter-sdk @ https://github.com/elliottech/lighter-python/archive/38a34672e7cb43c67d807ece25f125fda2dfdecf.tar.gz \
-    --hash=sha256:8417e601fa1caf21e41edebb737879919fee3da825056a1b13e2344288c7f432
+lighter-sdk @ https://github.com/elliottech/lighter-python/archive/b516d3be6bc129193d9fd9cd0e5f485d7373cafe.tar.gz \
+    --hash=sha256:6b07e342d4fbdf0e466c2ef34793b3b372d3adaf217d8bbeef2be8e7a2bcb973
 aiohappyeyeballs==2.7.1 \
     --hash=sha256:065665c041c42a5938ed220bdcd7230f22527fbec085e1853d2402c8a3615d9d \
     --hash=sha256:9243213661e29250eb41368e5daa826fc017156c3b8a11440826b2e3ed376472

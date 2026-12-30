@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from sparkling_terms import CHAIN_ID, NETWORK
 from lighter.nonce_manager import OptimisticNonceManager
 import time
+import warnings
 import json
 import fcntl
 import key_limits
@@ -51,7 +52,7 @@ def _permissions(index, slot, token, folder):
     result = _read_metadata("/api/v1/apikeys", auth=token, account_index=index, api_key_index=slot)
     public, limits = key_limits.parse(result, index, slot)
     key_limits.check_pin(folder, index, slot, public, limits)
-    return limits
+    return public, limits
 
 
 def _verify(index, token, slot, folder):
@@ -78,11 +79,17 @@ def _verify(index, token, slot, folder):
     )
     if books.get("code") != 200 or not markets:
         raise TradingUnavailable("No verified perp markets.")
-    limits = _permissions(index, slot, token, folder)
+    public, limits = _permissions(index, slot, token, folder)
     allowed = markets.intersection(limits["market_ids"])
     if not allowed:
         raise TradingUnavailable("No allowed perpetual markets.")
-    return expiry, allowed, limits["valid_until"] * 1000
+    end = limits["valid_until"]
+    if key_limits.is_schnorr(public):
+        end = min(end, key_limits.SCHNORR_END)
+        if end <= time.time():
+            raise TradingUnavailable("Schnorr key retired. Run sh scripts/setup.sh --rotate.")
+        warnings.warn("Schnorr key: Lighter retires it on 2027-01-15. Run sh scripts/setup.sh --rotate.")
+    return expiry, allowed, end * 1000
 
 
 class _WsNonces(OptimisticNonceManager):
