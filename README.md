@@ -19,6 +19,19 @@ sh scripts/setup.sh --rotate
 
 Команда регистрирует новый ключ в свободном слоте и сохраняет его в отдельный файл с окончанием `-ecdsa.env`. Старый ключ и его файл остаются без изменений. Ограничения можно перенести или задать заново. [Порядок замены](Для%20специалиста/sparkling-lighter-fund/references/spec.md#замена-ключа-schnorr).
 
+## Проверка архива
+
+Версии после 1.9.1 выходят как [GitHub Release](https://github.com/Swarm-AI-Labs/sparkling-lighter/releases) с файлом SHA-256 и подтверждением сборки. У архива 1.9.1 их нет. Скачайте zip и `.sha256` в одну папку и подставьте номер версии:
+
+```sh
+shasum -a 256 -c sparkling-lighter-X.Y.Z.zip.sha256
+gh attestation verify sparkling-lighter-X.Y.Z.zip --repo Swarm-AI-Labs/sparkling-lighter \
+  --signer-workflow Swarm-AI-Labs/sparkling-lighter/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z
+```
+
+Первая команда находит повреждённый файл. Вторая требует [GitHub CLI](https://cli.github.com) и подтверждает, что архив собран из этого тега. Если любая проверка не прошла, не запускайте клиент и сообщите Sparkling.
+
 ## Подпись и права в 1.10.0
 
 Владелец вводит только публичный L1-адрес и подтверждает сообщения в расширении Ethereum-кошелька на локальной странице. Приватный ключ кошелька и сид-фразу нельзя вводить в терминал или отправлять в чат. [Права торгового ключа и порядок настройки](Для%20специалиста/sparkling-lighter-fund/references/spec.md#права-ключа).
@@ -53,4 +66,4 @@ sh start.sh --testnet --prepare
 
 При обновлении со старой версии сохраните журналы и ключи. Для Mainnet перенесите старый файл подключения в `~/.config/sparkling-lighter-fund/mainnet.env` или укажите его путь в `SPARKLING_FUND_ENV`. После сверки сети добавьте строку `LIGHTER_NETWORK=mainnet`. Тестовой сети нужен отдельный ключ. Старый `sparkling.json` не подходит.
 
-[Условия и запуск](Для%20специалиста/sparkling-lighter-fund/references/spec.md) · [Интеграция Python](Для%20специалиста/sparkling-lighter-fund/references/integration.md) · [Восстановление и проверка зависимостей](docs/adr/0001-lighter.md)
+[Условия и запуск](Для%20специалиста/sparkling-lighter-fund/references/spec.md) · [Интеграция Python](Для%20специалиста/sparkling-lighter-fund/references/integration.md) · [Восстановление и проверка зависимостей](docs/adr/0001-lighter.md) · [Выпуск версии](docs/RELEASING.md)
