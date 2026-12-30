@@ -6,6 +6,7 @@ import sqlite3
 from websockets.exceptions import ConnectionClosedError
 import json
 import tempfile
+import warnings
 import time
 import key_limits
 from history import state_root
@@ -18,7 +19,7 @@ from unittest.mock import patch
 import lighter
 from feed import LIVE_GROUPS, Rejected, Book, NotReady, UnknownOutcome
 from history import Ledger, recover
-from sparkling_lighter import API, SignerClient, GroupOrder
+from sparkling_lighter import API, SignerClient, GroupOrder, TradingUnavailable, _verify
 
 ACCOUNT, SLOT = 12345, 100
 
@@ -237,6 +238,26 @@ class Trading(unittest.IsolatedAsyncioTestCase):
         await self.c._prepare()
         self.assertFalse(self.c.trading_ready)
         self.assertTrue(self.c.stream.cancel_only)
+
+    async def test_schnorr_key_trades_only_until_its_end(self):
+        self.assertTrue(self.c.trading_ready)
+        late = dict(LIMITS, valid_until=key_limits.SCHNORR_END + 60 * 86400)
+        for now, public, ready in (
+            (key_limits.SCHNORR_END - 60, PUBLIC, True),
+            (key_limits.SCHNORR_END, PUBLIC, False),
+            (key_limits.SCHNORR_END, "cd" * 20, True),
+        ):
+            with self.subTest(now=now, public=public), patch("sparkling_lighter.time.time", return_value=now), patch(
+                "sparkling_lighter._permissions", return_value=(public, late)
+            ), warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always")
+                if ready:
+                    expiry = _verify(ACCOUNT, "token", SLOT, None)[2]
+                    self.assertEqual(expiry // 1000, key_limits.SCHNORR_END if public == PUBLIC else late["valid_until"])
+                    self.assertEqual(bool(seen), public == PUBLIC)
+                else:
+                    with self.assertRaises(TradingUnavailable):
+                        _verify(ACCOUNT, "token", SLOT, None)
 
     async def test_key_expiry_limits_active_session(self):
         self.assertLess(self.c._verified[1], self.c.approval_expires_at_ms)

@@ -240,7 +240,8 @@ def confirm_empty_slot(index, slot):
         sys.exit("Key slot unavailable. No key replaced.")
 
 
-def save_pair(index, slot, key, public):
+def save_pair(index, slot, key, public, path=None):
+    path = path or ENV
     ENV.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if (
         ENV.parent.is_symlink()
@@ -250,7 +251,7 @@ def save_pair(index, slot, key, public):
         sys.exit("Use a private configuration directory owned by you with mode 700.")
     # Keep both halves of this generated pair so an interrupted registration
     # can be resumed without generating another key or replacing another slot.
-    with os.fdopen(os.open(ENV, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
         f.write(
             f"LIGHTER_NETWORK={NETWORK}\nLIGHTER_ACCOUNT_INDEX={index}\nLIGHTER_API_KEY_INDEX={slot}\n"
             f"LIGHTER_API_PRIVATE_KEY={key}\nLIGHTER_API_PUBLIC_KEY={public}\n"
@@ -259,25 +260,30 @@ def save_pair(index, slot, key, public):
         os.fsync(f.fileno())
 
 
-def saved_public(have):
-    fields = credential_fields(ENV)
+def saved_public(have, path=None):
+    fields = credential_fields(path or ENV)
     if not fields or not fields.get("LIGHTER_API_PUBLIC_KEY") or credentials_from_fields(fields) != have:
         sys.exit("No matching registration pair. Verify the key and slot with Lighter.")
     return fields["LIGHTER_API_PUBLIC_KEY"]
 
 
-async def register(have=None):
+async def register(have=None, *, path=None, replacing=None, limits=None):
+    """`replacing` is the account of a key being rotated: its successor goes to `path`."""
     import lighter
 
-    if os.environ.get("SPARKLING_FUND_ENV"):
+    if os.environ.get("SPARKLING_FUND_ENV") and not path:
         sys.exit("External credentials missing or unverified. No key created.")
     if have:
         index, slot, key = have
-        public = saved_public(have)
+        public = saved_public(have, path)
+        if key_limits.is_schnorr(public.removeprefix("0x")):
+            sys.exit("Сохранён незарегистрированный ключ Schnorr. Уберите его файл и создайте ключ заново.")
         confirm_empty_slot(index, slot)
         print(f"Resume registration of the saved key for Lighter Core account {index}, slot {slot}.")
     else:
         owner, index = wallet()
+        if replacing is not None and index != replacing:
+            sys.exit("Кошелёк другого счёта. Ключ не создан.")
         slot = free_slot(available_keys(index), index)
         print(f"Register a trading key for Lighter Core account {index}, slot {slot}.")
         print("Сначала подпишите ограничения для нового публичного ключа, затем его регистрацию.")
@@ -306,11 +312,12 @@ async def register(have=None):
             # The slot may have changed while waiting for owner confirmation.
             confirm_empty_slot(index, slot)
             if not have:
-                save_pair(index, slot, key, public)
-            elif saved_public(have) != public:
+                save_pair(index, slot, key, public, path)
+            elif saved_public(have, path) != public:
                 sys.exit("Saved credentials changed during setup.")
             expected = key_limits.preauthorize(
-                authed, index, slot, public, owner, owner_wallet.sign, lambda: confirm_empty_slot(index, slot)
+                authed, index, slot, public, owner, owner_wallet.sign, lambda: confirm_empty_slot(index, slot),
+                limits,
             )
             resp, err = await owner_wallet.change_api_key(
                 c, owner=owner, new_pubkey=public, api_key_index=slot,
@@ -366,6 +373,8 @@ def check_policy(client, index, slot, *, owner=None, readonly=False, edit=False)
         public, limits = key_limits.configure(
             client, authed, index, slot, wallet, owner_wallet.sign, owner=owner, readonly=readonly, edit=edit
         )
+        if key_limits.is_schnorr(public):
+            print("ВНИМАНИЕ: ключ Schnorr. Lighter отключает их 15.01.2027. Замените его: sh scripts/setup.sh --rotate")
         try:
             key_limits.check_pin(ledger.folder, index, slot, public, limits, enroll=not readonly)
         except ValueError as exc:
@@ -378,12 +387,57 @@ def check_approval_key(client, index, slot):
         sys.exit(APPROVE_GUIDE)
 
 
+def same_limits(limits):
+    """The old key's limits for its successor, if they are complete and the owner keeps them."""
+    try:
+        limits = key_limits.validated(limits)
+    except ValueError:
+        return None
+    key_limits.show(limits)
+    answer = input("SAME переносит эти ограничения на новый ключ, LIMIT задаёт другие: ").strip()
+    if answer not in ("SAME", "LIMIT"):
+        sys.exit("Замена отменена. Старый ключ не изменён.")
+    return limits if answer == "SAME" else None
+
+
+async def rotate(client, index, slot):
+    """Register an ECDSA key in a free slot. The old key and its file stay as they are."""
+    import lighter
+
+    public, limits = key_limits.read(client, authed, index, slot)
+    if not key_limits.is_schnorr(public):
+        print("Ключ уже ECDSA. Замена не нужна.")
+        return
+    path = ENV.with_name(ENV.stem + "-ecdsa.env")
+    have, owner = credentials(path), None
+    if have and have[0] != index:
+        sys.exit("В файле нового ключа другой счёт. Замена остановлена.")
+    new = None
+    try:
+        if have:
+            new = lighter.SignerClient(url=API, chain_id=CHAIN_ID, account_index=index, api_private_keys={have[1]: have[2]})
+        if not have or new.check_client():
+            have, owner = await register(have, path=path, replacing=index, limits=same_limits(limits))
+        if new is None:
+            new = lighter.SignerClient(url=API, chain_id=CHAIN_ID, account_index=index, api_private_keys={have[1]: have[2]})
+        if new.check_client():
+            sys.exit("Новый ключ не подтверждён. Сверьте слот на Lighter.")
+        check_policy(new, index, have[1], owner=owner)
+    finally:
+        if new:
+            await new.close()
+    print(f"Новый ключ ECDSA: слот {have[1]}, файл {path}")
+    print("1. Остановите бота и сверьте незавершённые команды старым ключом.")
+    print(f"2. Задайте боту SPARKLING_FUND_ENV={path} и запустите его. Каталог состояния не меняйте.")
+    print(f"3. Проверьте заявки и отзовите старый ключ в слоте {slot} на Lighter. Отзыв не снимает открытые заявки.")
+
+
 async def main(args=None):
     import lighter
 
     args = sys.argv[1:] if args is None else args
-    if args not in ([], ["--status"], ["--restrict"], ["--approve"]):
-        sys.exit("Run sh setup.sh [--status | --restrict | --approve]")
+    if args not in ([], ["--status"], ["--restrict"], ["--approve"], ["--rotate"]):
+        sys.exit("Run sh setup.sh [--status | --restrict | --approve | --rotate]")
     readonly = args == ["--status"]
     approving = args == ["--approve"]
     if approving and not os.environ.get("SPARKLING_FUND_ENV"):
@@ -410,6 +464,9 @@ async def main(args=None):
             have, owner = await register(have)
             if c.check_client():
                 sys.exit("Saved trading key still unverified. Check this slot on Lighter.")
+        if args == ["--rotate"]:
+            await rotate(c, index, slot)
+            return
         if args == ["--restrict"]:
             check_policy(c, index, slot, edit=True)
             return

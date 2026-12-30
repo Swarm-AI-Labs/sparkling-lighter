@@ -10,6 +10,24 @@ import time
 
 from sparkling_terms import CHAIN_ID
 
+# Lighter deprecates Schnorr keys on 2027-01-15. It does not say what happens to them then,
+# so this client opens no orders with one from 00:00 UTC. Cancels are left to the exchange.
+SCHNORR_END = 1799971200
+
+
+def is_schnorr(public):
+    """40-byte Schnorr key. An ECDSA key is shown by Lighter as a 20-byte address."""
+    return len(public) == 80
+
+
+def registered_as(public):
+    """What Lighter returns in place of a compressed ECDSA public key once it is registered."""
+    from eth_keys.datatypes import PublicKey
+    from eth_utils import keccak
+
+    point = PublicKey.from_compressed_bytes(bytes.fromhex(public)).to_bytes()
+    return keccak(b"LIGHTER_L2_ECDSA_V1" + point)[12:].hex()
+
 
 def read(client, request, index, slot):
     auth, err = client.create_auth_token_with_expiry(api_key_index=slot)
@@ -35,7 +53,8 @@ def parse(result, index, slot):
     limits = key.get("restrictions")
     if (type(key.get("account_index")) is not int or type(key.get("api_key_index")) is not int
             or key.get("account_index") != index or key.get("api_key_index") != slot
-            or not re.fullmatch(r"[a-f0-9]{80}", public) or not int(public, 16)
+            or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{80}", public) or not int(public, 16)
+            or key.get("key_type", 0 if is_schnorr(public) else 1) != (0 if is_schnorr(public) else 1)
             or not isinstance(limits, dict) or type(limits.get("valid_until")) is not int
             or any(not isinstance(limits.get(k), list) for k in ("market_ids", "series", "allowed_ips"))):
         raise ValueError("Lighter не подтвердил ключ и ограничения. Проверьте права на бирже.")
@@ -158,15 +177,16 @@ def post(request, form):
         raise SystemExit("Изменение прав не подтверждено. Проверьте статус перед повтором.")
 
 
-def preauthorize(request, index, slot, public, owner, sign, check_empty):
+def preauthorize(request, index, slot, public, owner, sign, check_empty, limits=None):
     public = public.lower().removeprefix("0x")
-    if not re.fullmatch(r"[a-f0-9]{80}", public) or not int(public, 16):
-        raise SystemExit("Invalid public key")
-    limits = prompt_policy(index, slot)
+    if not re.fullmatch(r"0[23][a-f0-9]{64}", public):
+        raise SystemExit("Нужен публичный ключ ECDSA.")
+    registered = registered_as(public)
+    limits = limits or prompt_policy(index, slot)
     form = signed_form(index, slot, public, limits, int(time.time()), owner, sign)
     check_empty()
     post(request, form)
-    return public, limits
+    return registered, limits
 
 
 def confirm(client, request, index, slot, public, limits):

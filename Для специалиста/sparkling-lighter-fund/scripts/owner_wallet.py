@@ -1,6 +1,5 @@
 """EIP-191 wallet confirmation. No wallet key material enters the wizard."""
 
-import base64
 import ctypes
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -145,12 +144,12 @@ def signed_payload(result, owner, expected_kind, expected):
 
 
 async def change_api_key(client, owner, new_pubkey, api_key_index, before_send):
-    result = client.signer.SignChangePubKey(
+    result = client.signer.SignChangeECDSAPubKey(
         ctypes.c_char_p(new_pubkey.encode()), 0, client.DEFAULT_NONCE, api_key_index, client.account_index,
     )
-    kind, payload, digest, _ = signed_payload(result, owner, 8, {
+    kind, payload, digest, _ = signed_payload(result, owner, 54, {
         "AccountIndex": client.account_index, "ApiKeyIndex": api_key_index,
-        "PubKey": base64.b64encode(bytes.fromhex(new_pubkey.removeprefix("0x"))).decode(),
+        "PubKey": list(bytes.fromhex(new_pubkey.removeprefix("0x"))),
     })
     before_send()
     response = await client.send_tx(tx_type=kind, tx_info=payload)

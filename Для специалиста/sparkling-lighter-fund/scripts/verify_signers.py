@@ -5,13 +5,13 @@ from pathlib import Path
 import sysconfig
 
 
-# Compared to the signed upstream Git tree. See docs/adr/0001-lighter.md.
+# Compared to the upstream Git tag, the PyPI package and the lighter-go release. See docs/adr/0001-lighter.md.
 EXPECTED = {
-    "darwin-amd64.dylib": "09d081f8cb6fdfcd098659fdbbfe3fd3487fd2c432119608adc8b572b139df11",
-    "darwin-arm64.dylib": "5dc6de23dfac70dac56b6005e2b2697db333939f76f570da281dd08d3bf1144d",
-    "linux-amd64.so": "3180f4b7d0079c40f7e9955b05084f9171501c8f30a63cb898e0f8a65ab2daa4",
-    "linux-arm64.so": "03ff9451a97ed17eea653dddedd1c05728feb583f6117480d48604332eeea60e",
-    "windows-amd64.dll": "ffdaf65fc420b62567a71d88fea0833932263836cbac44d3217db00149c3c498",
+    "darwin-amd64.dylib": "ee35637d7b0a683bad4debd2c1e6a890fd2afbf5dedd563465de1a824a69e6bd",
+    "darwin-arm64.dylib": "e50bd33e7dcc14aceb1964bb034ec51918c3b79c436b54cc6f513d7a88a1da2a",
+    "linux-amd64.so": "25ec4a5c64b63bf88b8144d8725cacebf7419eea209eaea8dedc40a60a4ba91c",
+    "linux-arm64.so": "1419fd5e9480101f5c0915ab59ce8d41cf34af4aa73ce105231b235bab257401",
+    "windows-amd64.dll": "f18c0444cb339967cc5302f738ffbf6d26e9bd686a0dea744025b1d9c7b78044",
 }
 
 
